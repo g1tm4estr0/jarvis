@@ -15,12 +15,36 @@ max_response_bytes = 4194304
 [limits]
 admission_queue_capacity = 64
 control_queue_capacity = 16
+active_interactive_queue_capacity = 8
+user_queue_capacity = 32
+speculative_queue_capacity = 16
+background_queue_capacity = 64
+aging_promote_after_streak = 5
+max_bg_restarts_without_progress = 3
+max_tool_steps = 6
+max_identical_failed_args = 2
+max_tool_result_bytes = 65536
 max_input_tokens = 4096
 max_output_tokens = 2048
 max_reasoning_tokens = 1536
 max_tool_result_tokens = 512
 total_budget_tokens = 8192
 tokio_worker_threads = 4
+
+[cpu_pool]
+short_workers = 2
+heavy_workers = 2
+short_queue_capacity = 32
+heavy_queue_capacity = 16
+
+[storage]
+db_path = "data/sqlite/jarvis.db"
+writer_queue_capacity = 128
+reader_pool_size = 4
+busy_timeout_ms = 5000
+enable_wal = true
+wal_autocheckpoint_pages = 1000
+max_wal_size_bytes = 67108864
 
 [telemetry]
 log_level = "info"

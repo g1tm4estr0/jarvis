@@ -44,12 +44,70 @@ pub enum LlmError {
     UnsupportedCapability(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum CoreError {
+    #[error("queue overloaded for priority class '{priority}' (capacity {capacity})")]
+    QueueOverloaded { priority: String, capacity: usize },
+    #[error("invalid request state transition: {from} -> {to}")]
+    InvalidStateTransition { from: String, to: String },
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("request expired (deadline exceeded)")]
+    Expired,
+    #[error("cpu pool error: {0}")]
+    CpuPool(String),
+    #[error("resource admission rejected: {0}")]
+    ResourceRejected(String),
+    #[error("background task exceeded max restarts ({max_restarts}) without progress")]
+    MaxRestartsExceeded { max_restarts: u32 },
+    #[error("approvals subsystem unavailable until stage 5B")]
+    ApprovalsUnavailable,
+    #[error("llm error: {0}")]
+    Llm(#[from] LlmError),
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("writer queue overloaded (capacity {capacity})")]
+    WriterOverloaded { capacity: usize },
+    #[error("writer thread closed")]
+    WriterClosed,
+    #[error("migration {version} checksum mismatch: expected {expected}, found {actual}")]
+    MigrationChecksumMismatch {
+        version: u32,
+        expected: String,
+        actual: String,
+    },
+    #[error("required sqlite compile option missing: {0}")]
+    MissingCompileOption(String),
+    #[error("entity not found: {entity} ({id})")]
+    NotFound { entity: &'static str, id: String },
+    #[error("conflict or invariant violation: {0}")]
+    Conflict(String),
+}
+
+impl From<StorageError> for CoreError {
+    fn from(err: StorageError) -> Self {
+        CoreError::Storage(err.to_string())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
     Llm(#[from] LlmError),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
