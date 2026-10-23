@@ -8,11 +8,24 @@ use crate::error::ConfigError;
 pub const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
 pub const DEFAULT_SECRETS_PATH: &str = "config/secrets.toml";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenBudget {
+    pub input: u32,
+    pub output: u32,
+    pub reasoning: u32,
+    pub tool_result: u32,
+    pub total: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub llm: LlmConfig,
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub cpu_pool: CpuPoolConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -38,12 +51,98 @@ pub struct LlmConfig {
 pub struct LimitsConfig {
     pub admission_queue_capacity: usize,
     pub control_queue_capacity: usize,
+    #[serde(default = "default_active_interactive_cap")]
+    pub active_interactive_queue_capacity: usize,
+    #[serde(default = "default_user_cap")]
+    pub user_queue_capacity: usize,
+    #[serde(default = "default_speculative_cap")]
+    pub speculative_queue_capacity: usize,
+    #[serde(default = "default_background_cap")]
+    pub background_queue_capacity: usize,
+    #[serde(default = "default_aging_streak")]
+    pub aging_promote_after_streak: u32,
+    #[serde(default = "default_max_bg_restarts")]
+    pub max_bg_restarts_without_progress: u32,
+    #[serde(default = "default_max_tool_steps")]
+    pub max_tool_steps: u32,
+    #[serde(default = "default_max_identical_failed_args")]
+    pub max_identical_failed_args: u32,
+    #[serde(default = "default_max_tool_result_bytes")]
+    pub max_tool_result_bytes: usize,
     pub max_input_tokens: u32,
     pub max_output_tokens: u32,
     pub max_reasoning_tokens: u32,
     pub max_tool_result_tokens: u32,
     pub total_budget_tokens: u32,
     pub tokio_worker_threads: usize,
+}
+
+fn default_active_interactive_cap() -> usize { 8 }
+fn default_user_cap() -> usize { 32 }
+fn default_speculative_cap() -> usize { 16 }
+fn default_background_cap() -> usize { 64 }
+fn default_aging_streak() -> u32 { 5 }
+fn default_max_bg_restarts() -> u32 { 3 }
+fn default_max_tool_steps() -> u32 { 6 }
+fn default_max_identical_failed_args() -> u32 { 2 }
+fn default_max_tool_result_bytes() -> usize { 65_536 }
+
+impl LimitsConfig {
+    pub fn default_token_budget(&self) -> TokenBudget {
+        TokenBudget {
+            input: self.max_input_tokens,
+            output: self.max_output_tokens,
+            reasoning: self.max_reasoning_tokens,
+            tool_result: self.max_tool_result_tokens,
+            total: self.total_budget_tokens,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CpuPoolConfig {
+    pub short_workers: usize,
+    pub heavy_workers: usize,
+    pub short_queue_capacity: usize,
+    pub heavy_queue_capacity: usize,
+}
+
+impl Default for CpuPoolConfig {
+    fn default() -> Self {
+        Self {
+            short_workers: 2,
+            heavy_workers: 2,
+            short_queue_capacity: 32,
+            heavy_queue_capacity: 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    pub db_path: PathBuf,
+    pub writer_queue_capacity: usize,
+    pub reader_pool_size: usize,
+    pub busy_timeout_ms: u64,
+    pub enable_wal: bool,
+    pub wal_autocheckpoint_pages: u32,
+    pub max_wal_size_bytes: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            db_path: PathBuf::from("data/sqlite/jarvis.db"),
+            writer_queue_capacity: 128,
+            reader_pool_size: 4,
+            busy_timeout_ms: 5000,
+            enable_wal: true,
+            wal_autocheckpoint_pages: 1000,
+            max_wal_size_bytes: 64 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,7 +288,6 @@ impl AppConfig {
             });
         }
 
-        // Проверка положительности тайм-аутов и лимитов
         if self.llm.connect_timeout_ms == 0 {
             return Err(ConfigError::Validation {
                 field: "llm.connect_timeout_ms",
@@ -227,7 +325,6 @@ impl AppConfig {
             });
         }
 
-        // Проверка положительности очередей и бюджетов
         if self.limits.admission_queue_capacity == 0 {
             return Err(ConfigError::Validation {
                 field: "limits.admission_queue_capacity",
@@ -238,6 +335,28 @@ impl AppConfig {
             return Err(ConfigError::Validation {
                 field: "limits.control_queue_capacity",
                 reason: "must be > 0".to_string(),
+            });
+        }
+        if self.limits.active_interactive_queue_capacity == 0
+            || self.limits.user_queue_capacity == 0
+            || self.limits.speculative_queue_capacity == 0
+            || self.limits.background_queue_capacity == 0
+        {
+            return Err(ConfigError::Validation {
+                field: "limits.*_queue_capacity",
+                reason: "all priority queue capacities must be > 0".to_string(),
+            });
+        }
+        if self.limits.aging_promote_after_streak == 0 {
+            return Err(ConfigError::Validation {
+                field: "limits.aging_promote_after_streak",
+                reason: "must be > 0".to_string(),
+            });
+        }
+        if self.limits.max_tool_steps == 0 || self.limits.max_tool_result_bytes == 0 {
+            return Err(ConfigError::Validation {
+                field: "limits.max_tool_*",
+                reason: "tool loop limits must be > 0".to_string(),
             });
         }
         if self.limits.max_input_tokens == 0 {
@@ -265,7 +384,34 @@ impl AppConfig {
             });
         }
 
-        // Проверка противоречий обязательных параметров
+        if self.cpu_pool.short_workers == 0
+            || self.cpu_pool.heavy_workers == 0
+            || self.cpu_pool.short_queue_capacity == 0
+            || self.cpu_pool.heavy_queue_capacity == 0
+        {
+            return Err(ConfigError::Validation {
+                field: "cpu_pool.*",
+                reason: "cpu_pool workers and capacities must be > 0".to_string(),
+            });
+        }
+
+        if self.storage.db_path.as_os_str().is_empty() {
+            return Err(ConfigError::Validation {
+                field: "storage.db_path",
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if self.storage.writer_queue_capacity == 0
+            || self.storage.reader_pool_size == 0
+            || self.storage.busy_timeout_ms == 0
+            || self.storage.max_wal_size_bytes == 0
+        {
+            return Err(ConfigError::Validation {
+                field: "storage.*",
+                reason: "storage capacities, timeouts, and WAL limits must be > 0".to_string(),
+            });
+        }
+
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
                 "llm.connect_timeout_ms cannot exceed llm.overall_timeout_ms".to_string(),
@@ -376,6 +522,15 @@ mod tests {
             limits: LimitsConfig {
                 admission_queue_capacity: 64,
                 control_queue_capacity: 16,
+                active_interactive_queue_capacity: 8,
+                user_queue_capacity: 32,
+                speculative_queue_capacity: 16,
+                background_queue_capacity: 64,
+                aging_promote_after_streak: 5,
+                max_bg_restarts_without_progress: 3,
+                max_tool_steps: 6,
+                max_identical_failed_args: 2,
+                max_tool_result_bytes: 65536,
                 max_input_tokens: 4096,
                 max_output_tokens: 2048,
                 max_reasoning_tokens: 1536,
@@ -383,6 +538,8 @@ mod tests {
                 total_budget_tokens: 8192,
                 tokio_worker_threads: 4,
             },
+            cpu_pool: CpuPoolConfig::default(),
+            storage: StorageConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),

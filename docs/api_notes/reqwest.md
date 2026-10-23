@@ -13,3 +13,10 @@ impl ClientBuilder {
     pub fn pool_idle_timeout<D: Into<Option<Duration>>>(self, val: D) -> ClientBuilder;
     pub fn build(self) -> reqwest::Result<Client>;
 }
+
+impl Response {
+    pub fn status(&self) -> StatusCode;
+    pub fn bytes_stream(self) -> impl Stream<Item = reqwest::Result<bytes::Bytes>>;
+    pub async fn json<T: DeserializeOwned>(self) -> reqwest::Result<T>;
+    pub async fn text(self) -> reqwest::Result<String>;
+}
