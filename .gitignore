@@ -1,0 +1,17 @@
+# .gitignore
+target/
+/data/
+/logs/
+/models/*.gguf
+/models/*.onnx
+/models/*.bin
+/models/*.onnx.json
+*.gguf
+*.wav
+*.pcm
+/config/local.toml
+/config/secrets.toml
+.env
+.env.*
+ui_token
+/data/ui_token

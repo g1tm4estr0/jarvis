@@ -1,0 +1,32 @@
+# config/default.toml
+[llm]
+base_url = "http://127.0.0.1:8080"
+declared_ctx = 8192
+profile = "auto-detected"
+model_gguf_path = 'C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf'
+# llama_server_exe = 'C:\path\to\llama-server.exe'
+connect_timeout_ms = 5000
+read_timeout_ms = 30000
+overall_timeout_ms = 180000
+cancel_grace_timeout_ms = 3000
+max_sse_event_bytes = 262144
+max_response_bytes = 4194304
+
+[limits]
+admission_queue_capacity = 64
+control_queue_capacity = 16
+max_input_tokens = 4096
+max_output_tokens = 2048
+max_reasoning_tokens = 1536
+max_tool_result_tokens = 512
+total_budget_tokens = 8192
+tokio_worker_threads = 4
+
+[telemetry]
+log_level = "info"
+log_dir = "logs"
+log_prompts = false
+
+[paths]
+cache_dir = "data/cache"
+compatibility_doc_path = "docs/COMPATIBILITY.md"

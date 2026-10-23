@@ -1,0 +1,977 @@
+// src/adapters/cli.rs
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+use crate::config::{AppConfig, LoadedConfig};
+use crate::error::{AppError, LlmError};
+use crate::llm::capabilities::{CapabilityState, LlmCapabilities};
+use crate::llm::client::LlamaHttpClient;
+use crate::llm::protocol::{LlmEvent, LlmRequest};
+use crate::llm::scheduler::LlmPermitGate;
+use crate::telemetry::init_telemetry;
+use crate::telemetry::metrics::{sample_current_process_rss_bytes, sample_gpu_vram_used_bytes};
+
+#[derive(Debug, Parser)]
+#[command(name = "jarvis", version, about = "Jarvis local assistant CLI (Stage 0)")]
+pub struct CliArgs {
+    /// Явный путь к конфигурационному файлу TOML
+    #[arg(short, long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Явный путь к файлу секретов TOML
+    #[arg(long, global = true)]
+    pub secrets: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Показать эффективные несекретные настройки
+    Config,
+    /// Диагностика окружения и совместимости llama-server (docs/COMPATIBILITY.md)
+    Doctor,
+    /// Отправить текстовый запрос к Qwen через llama-server
+    Ask {
+        /// Текст запроса
+        prompt: String,
+        /// Отключить рассуждения (chat_template_kwargs.enable_thinking = false)
+        #[arg(long)]
+        no_think: bool,
+        /// Отменить запрос через указанное число миллисекунд (для проверки отмены)
+        #[arg(long)]
+        cancel_after_ms: Option<u64>,
+    },
+}
+
+pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
+    let loaded = AppConfig::load(args.config.as_deref(), args.secrets.as_deref())?;
+    let _telemetry_guard = init_telemetry(&loaded.app.telemetry)?;
+
+    match args.command {
+        CliCommand::Config => run_config_cmd(&loaded),
+        CliCommand::Ask {
+            prompt,
+            no_think,
+            cancel_after_ms,
+        } => run_ask_cmd(&loaded, &prompt, no_think, cancel_after_ms).await,
+        CliCommand::Doctor => run_doctor_cmd(&loaded).await,
+    }
+}
+
+fn run_config_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
+    let toml_str = loaded
+        .app
+        .to_effective_non_secret_toml()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    println!("# Effective non-secret configuration (from {})", loaded.config_path.display());
+    println!("{toml_str}");
+    Ok(())
+}
+
+async fn run_ask_cmd(
+    loaded: &LoadedConfig,
+    prompt: &str,
+    no_think: bool,
+    cancel_after_ms: Option<u64>,
+) -> Result<(), AppError> {
+    let client = LlamaHttpClient::with_api_key(
+        loaded.app.llm.clone(),
+        loaded.secrets.llm_api_key.clone(),
+    )?;
+    let gate = LlmPermitGate::with_llama_client(client);
+
+    let enable_thinking = if no_think { Some(false) } else { None };
+    let req = LlmRequest::new_simple_user(prompt.to_string(), enable_thinking);
+    let cancel = CancellationToken::new();
+
+    if let Some(delay_ms) = cancel_after_ms {
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            cancel_clone.cancel();
+        });
+    }
+
+    let ctrl_c_cancel = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_cancel.cancel();
+        }
+    });
+
+    info!(
+        generation_id = %req.generation_id,
+        no_think = no_think,
+        prompt_chars = prompt.chars().count(),
+        "starting CLI ask request"
+    );
+
+    let mut reasoning_chars = 0usize;
+    let res = gate
+        .execute_exclusive(req, cancel, |ev| match ev {
+            LlmEvent::ContentDelta(text) => {
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+            LlmEvent::ReasoningDelta(r) => {
+                reasoning_chars += r.chars().count();
+            }
+            LlmEvent::ToolCallDelta { .. }
+            | LlmEvent::Usage(_)
+            | LlmEvent::Finished { .. }
+            | LlmEvent::Failed(_) => {}
+        })
+        .await;
+
+    println!();
+
+    match res {
+        Ok(metrics) => {
+            eprintln!(
+                "[metrics] warmup={:?} admission={}ms backend_wait={:?}ms ttft={:?}ms first_text={:?}ms first_sentence={:?}ms total={}ms reasoning_chars={} tokens(in={:?}, out={:?}, reason={:?}) rss_mb={:?} vram_mb={:?}",
+                metrics.warmup_state,
+                metrics.admission_wait_ms,
+                metrics.backend_wait_ms,
+                metrics.ttft_ms,
+                metrics.time_to_first_final_text_ms,
+                metrics.time_to_first_sentence_ms,
+                metrics.total_duration_ms,
+                reasoning_chars,
+                metrics.prompt_tokens,
+                metrics.completion_tokens,
+                metrics.reasoning_tokens,
+                metrics.process_rss_bytes.map(|b| b / (1024 * 1024)),
+                metrics.backend_vram_used_bytes.map(|b| b / (1024 * 1024)),
+            );
+            Ok(())
+        }
+        Err(LlmError::Cancelled) => {
+            eprintln!("[cancelled] operation was cancelled cleanly");
+            Err(AppError::Llm(LlmError::Cancelled))
+        }
+        Err(err) => Err(AppError::Llm(err)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GgufHashCacheEntry {
+    path: String,
+    size_bytes: u64,
+    mtime_unix_secs: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct GgufHashCacheFile {
+    entries: BTreeMap<String, GgufHashCacheEntry>,
+}
+
+struct DoctorReportData {
+    checked_at: String,
+    rustc_version: String,
+    os_arch: String,
+    llama_server_version: String,
+    base_url: String,
+    health_status: String,
+    props_summary: String,
+    models_summary: String,
+    slot_field_names: String,
+    slot_state_semantics: String,
+    capabilities: LlmCapabilities,
+    thinking_disable_details: String,
+    chat_json_schema_details: String,
+    completion_json_schema_details: String,
+    tool_calls_details: String,
+    gguf_path_display: String,
+    gguf_size_bytes: Option<u64>,
+    gguf_sha256: String,
+    vram_total_mb: Option<u64>,
+    vram_used_mb: Option<u64>,
+    process_rss_mb: Option<u64>,
+}
+
+async fn run_doctor_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
+    eprintln!("=== Jarvis Doctor (Stage 0) ===");
+    let client = LlamaHttpClient::with_api_key(
+        loaded.app.llm.clone(),
+        loaded.secrets.llm_api_key.clone(),
+    )?;
+    let gate = LlmPermitGate::with_llama_client(client.clone());
+
+    let checked_at = jiff::Timestamp::now().to_string();
+    let rustc_version = detect_rustc_version();
+    let os_arch = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
+
+    let mut llama_server_version = loaded
+        .app
+        .llm
+        .llama_server_exe
+        .as_deref()
+        .and_then(detect_llama_server_exe_version)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut caps = LlmCapabilities::default();
+
+    // 1. GET /health
+    let health_status = match get_json_or_text(&client, "/health").await {
+        Ok((status, val)) => format!("HTTP {} ({})", status, compact_json(&val)),
+        Err(e) => format!("unreachable ({e})"),
+    };
+    eprintln!("[doctor] /health -> {health_status}");
+
+    // 2. GET /props
+    let mut props_summary = "unknown".to_string();
+    if let Ok((status, val)) = get_json_or_text(&client, "/props").await {
+        if status == 200 {
+            if llama_server_version == "unknown" {
+                if let Some(bi) = val.get("build_info").and_then(Value::as_str) {
+                    llama_server_version = format!("{bi} (from /props)");
+                }
+            }
+            let default_n_ctx = val
+                .get("default_generation_settings")
+                .and_then(|s| s.get("n_ctx"))
+                .and_then(Value::as_u64);
+            let total_slots = val.get("total_slots").and_then(Value::as_u64);
+            let model_path = val.get("model_path").and_then(Value::as_str);
+            props_summary = format!(
+                "total_slots={}, default_n_ctx={}, model_path={}",
+                total_slots
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                default_n_ctx
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                model_path.unwrap_or("unknown")
+            );
+        }
+    }
+    eprintln!("[doctor] /props -> {props_summary}");
+
+    // 3. GET /v1/models
+    let mut models_summary = "unknown".to_string();
+    if let Ok((status, val)) = get_json_or_text(&client, "/v1/models").await {
+        if status == 200 {
+            if let Some(first_id) = val
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+            {
+                caps.model_id = Some(first_id.to_string());
+                models_summary = first_id.to_string();
+            } else {
+                models_summary = compact_json(&val);
+            }
+        }
+    }
+    eprintln!("[doctor] /v1/models -> {models_summary}");
+
+    // 4. GET /slots — фактические поля, n_parallel, n_ctx, kv_unified
+    let mut slot_field_names = "unknown".to_string();
+    let mut slot_state_semantics = "unknown".to_string();
+    match get_json_or_text(&client, "/slots").await {
+        Ok((200, val)) => {
+            caps.slots_endpoint = CapabilityState::Supported;
+            if let Some(arr) = val.as_array() {
+                let n_parallel = arr.len() as u32;
+                caps.n_parallel = Some(n_parallel);
+                if let Some(first) = arr.first().and_then(Value::as_object) {
+                    let keys: Vec<String> = first.keys().cloned().collect();
+                    slot_field_names = keys.join(", ");
+
+                    let is_proc = first.get("is_processing");
+                    let state_val = first.get("state");
+                    slot_state_semantics = format!(
+                        "is_processing={:?}, state={:?}",
+                        is_proc, state_val
+                    );
+
+                    if let Some(n_ctx_slot) = first.get("n_ctx").and_then(Value::as_u64) {
+                        caps.n_ctx_per_slot = Some(n_ctx_slot as u32);
+                    }
+                    if let Some(kv_u) = first
+                        .get("kv_unified")
+                        .or_else(|| first.get("is_kv_unified"))
+                        .and_then(Value::as_bool)
+                    {
+                        caps.kv_unified = Some(kv_u);
+                    }
+                }
+                if let Some(per_slot) = caps.n_ctx_per_slot {
+                    caps.n_ctx_total = Some(match caps.kv_unified {
+                        Some(true) => per_slot,
+                        _ => per_slot.saturating_mul(n_parallel),
+                    });
+                }
+            }
+        }
+        Ok((status, _)) => {
+            caps.slots_endpoint = CapabilityState::Unsupported;
+            slot_state_semantics = format!("HTTP {status}");
+        }
+        Err(_) => {
+            caps.slots_endpoint = CapabilityState::Unknown;
+        }
+    }
+    eprintln!(
+        "[doctor] /slots -> status={}, n_parallel={:?}, n_ctx_per_slot={:?}, fields=[{}]",
+        caps.slots_endpoint.as_str(),
+        caps.n_parallel,
+        caps.n_ctx_per_slot,
+        slot_field_names
+    );
+
+    // 5. POST /tokenize
+    caps.tokenize = probe_tokenize(&client).await;
+    eprintln!("[doctor] /tokenize -> {}", caps.tokenize.as_str());
+
+    // 6. GET /metrics
+    caps.metrics_endpoint = match get_json_or_text(&client, "/metrics").await {
+        Ok((200, _)) => CapabilityState::Supported,
+        Ok(_) => CapabilityState::Unsupported,
+        Err(_) => CapabilityState::Unknown,
+    };
+    eprintln!("[doctor] /metrics -> {}", caps.metrics_endpoint.as_str());
+
+    // 7. Пробный запрос: reasoning_content (при дефолтном thinking) и отключение через chat_template_kwargs.enable_thinking = false
+    let (reasoning_state, thinking_disable_state, thinking_disable_details) =
+        probe_reasoning_and_disable_thinking(&gate).await;
+    caps.reasoning_content = reasoning_state;
+    caps.enable_thinking_param = thinking_disable_state;
+    eprintln!(
+        "[doctor] reasoning_content={}, enable_thinking_param={} ({})",
+        caps.reasoning_content.as_str(),
+        caps.enable_thinking_param.as_str(),
+        thinking_disable_details
+    );
+
+    // 8. Пробный запрос: tool calls в /v1/chat/completions
+    let (tc_state, tool_calls_details) = probe_tool_calls(&gate).await;
+    caps.tool_calls = tc_state;
+    eprintln!(
+        "[doctor] tool_calls={} ({})",
+        caps.tool_calls.as_str(),
+        tool_calls_details
+    );
+
+    // 9. Пробный запрос: response_format json_schema в /v1/chat/completions
+    let (chat_schema_state, chat_json_schema_details) = probe_chat_json_schema(&gate).await;
+    caps.chat_json_schema = chat_schema_state;
+    eprintln!(
+        "[doctor] chat_json_schema={} ({})",
+        caps.chat_json_schema.as_str(),
+        chat_json_schema_details
+    );
+
+    // 10. Пробный запрос: json_schema в /completion
+    let (comp_schema_state, completion_json_schema_details) =
+        probe_completion_json_schema(&client).await;
+    caps.completion_json_schema = comp_schema_state;
+    eprintln!(
+        "[doctor] completion_json_schema={} ({})",
+        caps.completion_json_schema.as_str(),
+        completion_json_schema_details
+    );
+
+    // 11. VRAM через NVML и RAM процесса
+    let vram = sample_gpu_vram_used_bytes();
+    let vram_total_mb = vram.map(|(tot, _)| tot / (1024 * 1024));
+    let vram_used_mb = vram.map(|(_, used)| used / (1024 * 1024));
+    let process_rss_mb = sample_current_process_rss_bytes().map(|b| b / (1024 * 1024));
+
+    // 12. Потоковый SHA-256 файла GGUF с кэшем по (path, size, mtime)
+    let (gguf_path_display, gguf_size_bytes, gguf_sha256) = match &loaded.app.llm.model_gguf_path {
+        Some(p) => compute_or_load_gguf_sha256(p, &loaded.app.paths.cache_dir),
+        None => ("unknown (not configured)".to_string(), None, "unknown".to_string()),
+    };
+
+    caps.server_version = if llama_server_version == "unknown" {
+        None
+    } else {
+        Some(llama_server_version.clone())
+    };
+
+    let report = DoctorReportData {
+        checked_at,
+        rustc_version,
+        os_arch,
+        llama_server_version,
+        base_url: loaded.app.llm.base_url.clone(),
+        health_status,
+        props_summary,
+        models_summary,
+        slot_field_names,
+        slot_state_semantics,
+        capabilities: caps,
+        thinking_disable_details,
+        chat_json_schema_details,
+        completion_json_schema_details,
+        tool_calls_details,
+        gguf_path_display,
+        gguf_size_bytes,
+        gguf_sha256,
+        vram_total_mb,
+        vram_used_mb,
+        process_rss_mb,
+    };
+
+    write_compatibility_doc(&loaded.app.paths.compatibility_doc_path, &report)?;
+    println!(
+        "Compatibility passport written to {}",
+        loaded.app.paths.compatibility_doc_path.display()
+    );
+    Ok(())
+}
+
+fn detect_rustc_version() -> String {
+    Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn detect_llama_server_exe_version(exe_path: &Path) -> Option<String> {
+    if !exe_path.exists() {
+        return None;
+    }
+    let out = Command::new(exe_path).arg("--version").output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let first_line = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    Some(first_line.to_string())
+}
+
+async fn get_json_or_text(
+    client: &LlamaHttpClient,
+    path: &str,
+) -> Result<(u16, Value), String> {
+    let url = client.endpoint_url(path);
+    let resp = client
+        .http()
+        .get(&url)
+        .timeout(Duration::from_millis(client.config().connect_timeout_ms))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let val = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+    Ok((status, val))
+}
+
+async fn probe_tokenize(client: &LlamaHttpClient) -> CapabilityState {
+    let url = client.endpoint_url("/tokenize");
+    let resp = client
+        .http()
+        .post(&url)
+        .timeout(Duration::from_millis(client.config().connect_timeout_ms))
+        .json(&json!({ "content": "Проверка токенизации Jarvis" }))
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(val) = r.json::<Value>().await {
+                if val.get("tokens").and_then(Value::as_array).is_some() {
+                    return CapabilityState::Supported;
+                }
+            }
+            CapabilityState::Unsupported
+        }
+        Ok(_) => CapabilityState::Unsupported,
+        Err(_) => CapabilityState::Unknown,
+    }
+}
+
+async fn probe_reasoning_and_disable_thinking(
+    gate: &LlmPermitGate,
+) -> (CapabilityState, CapabilityState, String) {
+    // 1. Запрос с дефолтным thinking (enable_thinking = Some(true))
+    let mut req_think = LlmRequest::new_simple_user("Ответь одним словом: да", Some(true));
+    req_think.options.max_tokens = Some(96);
+    req_think.options.temperature = Some(0.0);
+
+    let mut saw_reasoning_with_think = false;
+    let res_think = gate
+        .execute_exclusive(req_think, CancellationToken::new(), |ev| {
+            if matches!(ev, LlmEvent::ReasoningDelta(s) if !s.is_empty()) {
+                saw_reasoning_with_think = true;
+            }
+        })
+        .await;
+
+    // 2. Запрос с отключённым thinking (chat_template_kwargs.enable_thinking = false)
+    let mut req_nothink = LlmRequest::new_simple_user("Ответь одним словом: да", Some(false));
+    req_nothink.options.max_tokens = Some(32);
+    req_nothink.options.temperature = Some(0.0);
+
+    let mut saw_reasoning_when_disabled = false;
+    let mut saw_content_when_disabled = false;
+    let res_nothink = gate
+        .execute_exclusive(req_nothink, CancellationToken::new(), |ev| match ev {
+            LlmEvent::ReasoningDelta(s) if !s.is_empty() => {
+                saw_reasoning_when_disabled = true;
+            }
+            LlmEvent::ContentDelta(s) if !s.is_empty() => {
+                saw_content_when_disabled = true;
+            }
+            _ => {}
+        })
+        .await;
+
+    let reasoning_state = match res_think {
+        Ok(_) if saw_reasoning_with_think => CapabilityState::Supported,
+        Ok(_) => CapabilityState::Unsupported,
+        Err(_) => CapabilityState::Unknown,
+    };
+
+    let (disable_state, details) = match res_nothink {
+        Ok(_) if !saw_reasoning_when_disabled && saw_content_when_disabled => (
+            CapabilityState::Supported,
+            "chat_template_kwargs.enable_thinking=false suppressed reasoning_content and produced direct content".to_string(),
+        ),
+        Ok(_) if saw_reasoning_when_disabled => (
+            CapabilityState::Unsupported,
+            "reasoning deltas still emitted despite enable_thinking=false".to_string(),
+        ),
+        Ok(_) => (
+            CapabilityState::Unknown,
+            "completed without reasoning or content delta".to_string(),
+        ),
+        Err(e) => (CapabilityState::Unknown, format!("probe failed: {e}")),
+    };
+
+    (reasoning_state, disable_state, details)
+}
+
+async fn probe_tool_calls(gate: &LlmPermitGate) -> (CapabilityState, String) {
+    let mut req = LlmRequest::new_simple_user(
+        "Вызови функцию get_current_time без аргументов.",
+        Some(false),
+    );
+    req.options.max_tokens = Some(128);
+    req.options.temperature = Some(0.0);
+    req.options.tools = Some(vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Возвращает текущее локальное время",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }
+    })]);
+
+    let mut assembled_count = 0usize;
+    let mut saw_tool_delta = false;
+    let res = gate
+        .execute_exclusive(req, CancellationToken::new(), |ev| match ev {
+            LlmEvent::ToolCallDelta { .. } => {
+                saw_tool_delta = true;
+            }
+            LlmEvent::Finished { tool_calls, .. } => {
+                assembled_count = tool_calls.len();
+            }
+            _ => {}
+        })
+        .await;
+
+    match res {
+        Ok(_) if assembled_count > 0 || saw_tool_delta => (
+            CapabilityState::Supported,
+            format!("assembled {assembled_count} tool call(s)"),
+        ),
+        Ok(_) => (
+            CapabilityState::Unsupported,
+            "request succeeded but model returned plain content instead of tool_calls".to_string(),
+        ),
+        Err(LlmError::Protocol(msg)) => (CapabilityState::Unsupported, msg),
+        Err(e) => (CapabilityState::Unknown, format!("probe error: {e}")),
+    }
+}
+
+async fn probe_chat_json_schema(gate: &LlmPermitGate) -> (CapabilityState, String) {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+    });
+
+    let mut req = LlmRequest::new_simple_user(
+        "Верни JSON с полем ok = true.",
+        Some(false),
+    );
+    req.options.max_tokens = Some(64);
+    req.options.temperature = Some(0.0);
+    req.options.json_schema = Some(schema);
+
+    let mut collected = String::new();
+    let res = gate
+        .execute_exclusive(req, CancellationToken::new(), |ev| {
+            if let LlmEvent::ContentDelta(s) = ev {
+                collected.push_str(s);
+            }
+        })
+        .await;
+
+    match res {
+        Ok(_) => match serde_json::from_str::<Value>(collected.trim()) {
+            Ok(v) if v.get("ok").and_then(Value::as_bool).is_some() => (
+                CapabilityState::Supported,
+                format!("valid JSON returned: {}", collected.trim()),
+            ),
+            Ok(v) => (
+                CapabilityState::Unsupported,
+                format!("JSON did not match required field 'ok': {v}"),
+            ),
+            Err(e) => (
+                CapabilityState::Unsupported,
+                format!("non-JSON output '{}': {e}", collected.trim()),
+            ),
+        },
+        Err(LlmError::Protocol(msg)) => (CapabilityState::Unsupported, msg),
+        Err(e) => (CapabilityState::Unknown, format!("probe error: {e}")),
+    }
+}
+
+async fn probe_completion_json_schema(client: &LlamaHttpClient) -> (CapabilityState, String) {
+    let url = client.endpoint_url("/completion");
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+    });
+
+    let body = json!({
+        "prompt": "Return JSON {\"ok\": true}: ",
+        "n_predict": 32,
+        "temperature": 0.0,
+        "stream": false,
+        "json_schema": schema
+    });
+
+    let resp = client
+        .http()
+        .post(&url)
+        .timeout(Duration::from_millis(client.config().read_timeout_ms))
+        .json(&body)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(val) => {
+                let content = val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                match serde_json::from_str::<Value>(content) {
+                    Ok(parsed) if parsed.get("ok").and_then(Value::as_bool).is_some() => (
+                        CapabilityState::Supported,
+                        format!("valid JSON from /completion: {content}"),
+                    ),
+                    _ => (
+                        CapabilityState::Unsupported,
+                        format!("unexpected /completion content: {content}"),
+                    ),
+                }
+            }
+            Err(e) => (CapabilityState::Unsupported, format!("invalid response JSON: {e}")),
+        },
+        Ok(r) => (
+            CapabilityState::Unsupported,
+            format!("HTTP {}", r.status().as_u16()),
+        ),
+        Err(e) => (CapabilityState::Unknown, format!("request failed: {e}")),
+    }
+}
+
+fn compute_or_load_gguf_sha256(
+    gguf_path: &Path,
+    cache_dir: &Path,
+) -> (String, Option<u64>, String) {
+    let display_path = gguf_path.display().to_string();
+    let meta = match fs::metadata(gguf_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                format!("{display_path} (not accessible: {e})"),
+                None,
+                "unknown".to_string(),
+            );
+        }
+    };
+
+    let size_bytes = meta.len();
+    let mtime_unix_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let canonical_key = fs::canonicalize(gguf_path)
+        .unwrap_or_else(|_| gguf_path.to_path_buf())
+        .display()
+        .to_string();
+
+    let cache_file_path = cache_dir.join("gguf_sha256_cache.json");
+    let mut cache_data: GgufHashCacheFile = fs::read_to_string(&cache_file_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    if let Some(hit) = cache_data.entries.get(&canonical_key) {
+        if hit.size_bytes == size_bytes && hit.mtime_unix_secs == mtime_unix_secs {
+            eprintln!(
+                "[doctor] GGUF SHA-256 loaded from cache ({} MB): {}",
+                size_bytes / (1024 * 1024),
+                hit.sha256
+            );
+            return (display_path, Some(size_bytes), hit.sha256.clone());
+        }
+    }
+
+    let mut file = match File::open(gguf_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                format!("{display_path} (open error: {e})"),
+                Some(size_bytes),
+                "unknown".to_string(),
+            );
+        }
+    };
+
+    eprintln!(
+        "[doctor] computing streaming SHA-256 for {} ({} MB)...",
+        display_path,
+        size_bytes / (1024 * 1024)
+    );
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 8 * 1024 * 1024]; // 8 МБ буфер без загрузки 5+ ГБ в RAM
+    let mut processed: u64 = 0;
+    let mut last_report = Instant::now();
+
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return (
+                    format!("{display_path} (read error: {e})"),
+                    Some(size_bytes),
+                    "unknown".to_string(),
+                );
+            }
+        };
+        hasher.update(&buf[..n]);
+        processed += n as u64;
+
+        if last_report.elapsed() >= Duration::from_millis(500) && size_bytes > 0 {
+            let pct = (processed * 100) / size_bytes;
+            eprintln!(
+                "[doctor] SHA-256 progress: {pct}% ({} / {} MB)",
+                processed / (1024 * 1024),
+                size_bytes / (1024 * 1024)
+            );
+            last_report = Instant::now();
+        }
+    }
+
+    let digest_hex = format!("{:x}", hasher.finalize());
+    eprintln!("[doctor] GGUF SHA-256 = {digest_hex}");
+
+    cache_data.entries.insert(
+        canonical_key.clone(),
+        GgufHashCacheEntry {
+            path: canonical_key,
+            size_bytes,
+            mtime_unix_secs,
+            sha256: digest_hex.clone(),
+        },
+    );
+
+    if fs::create_dir_all(cache_dir).is_ok() {
+        if let Ok(json_str) = serde_json::to_string_pretty(&cache_data) {
+            let _ = fs::write(&cache_file_path, json_str);
+        }
+    }
+
+    (display_path, Some(size_bytes), digest_hex)
+}
+
+fn compact_json(val: &Value) -> String {
+    let s = serde_json::to_string(val).unwrap_or_else(|_| "unknown".to_string());
+    if s.chars().count() > 160 {
+        let head: String = s.chars().take(160).collect();
+        format!("{head}...")
+    } else {
+        s
+    }
+}
+
+fn write_compatibility_doc(path: &Path, r: &DoctorReportData) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existing_dep_section = fs::read_to_string(path)
+        .ok()
+        .and_then(|old| {
+            old.find("## 5. Проверка совместной сборки тяжёлых зависимостей")
+                .map(|idx| old[idx..].to_string())
+        })
+        .unwrap_or_else(|| {
+            "## 5. Проверка совместной сборки тяжёлых зависимостей (tools/dep_probe)\n\n- Статус: `pending` (заполняется после запуска `cargo build --release` в `tools/dep_probe`).\n".to_string()
+        });
+
+    let doc = format!(
+        "# Паспорт совместимости Jarvis (COMPATIBILITY)\n\n\
+        Сформировано командой `jarvis doctor`: `{checked_at}`\n\n\
+        ## 1. Инструментарий и ОС\n\n\
+        | Параметр | Значение |\n\
+        | :--- | :--- |\n\
+        | Версия Rust (`rustc`) | `{rustc}` |\n\
+        | ОС и архитектура | `{os_arch}` |\n\
+        | Версия / commit `llama-server` | `{llama_ver}` |\n\
+        | Проверенный API endpoint | `{base_url}` |\n\
+        | Статус `GET /health` | `{health}` |\n\
+        | Сводка `GET /props` | `{props}` |\n\n\
+        ## 2. Модель и аппаратные ресурсы\n\n\
+        | Параметр | Значение |\n\
+        | :--- | :--- |\n\
+        | Идентификатор модели (`/v1/models`) | `{model_id}` |\n\
+        | Локальный путь GGUF | `{gguf_path}` |\n\
+        | Размер GGUF (байт) | `{gguf_size}` |\n\
+        | SHA-256 GGUF | `{gguf_sha256}` |\n\
+        | VRAM (после загрузки модели, NVML) | `total = {vram_tot}, used = {vram_used}` |\n\
+        | RAM процесса `jarvis.exe` | `{rss}` |\n\n\
+        ## 3. Контекст и слоты (`GET /slots`)\n\n\
+        | Параметр | Значение |\n\
+        | :--- | :--- |\n\
+        | Доступность `GET /slots` | `{slots_ep}` |\n\
+        | Число слотов (`n_parallel`) | `{n_parallel}` |\n\
+        | Контекст на слот (`n_ctx_per_slot`) | `{n_ctx_slot}` |\n\
+        | Общий контекст (`n_ctx_total`) | `{n_ctx_total}` |\n\
+        | `kv_unified` | `{kv_unified}` |\n\
+        | Фактические поля элемента `/slots` | `{slot_fields}` |\n\
+        | Семантика состояния слота | `{slot_semantics}` |\n\n\
+        ## 4. Проверенные возможности API\n\n\
+        | Возможность | Статус | Примечание |\n\
+        | :--- | :--- | :--- |\n\
+        | Tokenization (`POST /tokenize`) | `{tokenize}` | Для `token_budget` этапа 3 |\n\
+        | Отдельное поле `reasoning_content` | `{reasoning}` | В `/v1/chat/completions` |\n\
+        | Отключение thinking (`chat_template_kwargs.enable_thinking`) | `{enable_thinking}` | `{thinking_details}` |\n\
+        | Tool calls (`/v1/chat/completions`) | `{tool_calls}` | `{tool_details}` |\n\
+        | `response_format` `json_schema` (`/v1/chat/completions`) | `{chat_schema}` | `{chat_schema_details}` |\n\
+        | `json_schema` (`/completion`) | `{comp_schema}` | `{comp_schema_details}` |\n\
+        | Metrics (`GET /metrics`) | `{metrics_ep}` | Prometheus/серверные метрики |\n\n\
+        {dep_section}",
+        checked_at = r.checked_at,
+        rustc = r.rustc_version,
+        os_arch = r.os_arch,
+        llama_ver = r.llama_server_version,
+        base_url = r.base_url,
+        health = r.health_status,
+        props = r.props_summary,
+        model_id = r
+            .capabilities
+            .model_id
+            .as_deref()
+            .unwrap_or(&r.models_summary),
+        gguf_path = r.gguf_path_display,
+        gguf_size = r
+            .gguf_size_bytes
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        gguf_sha256 = r.gguf_sha256,
+        vram_tot = r
+            .vram_total_mb
+            .map(|v| format!("{v} MiB"))
+            .unwrap_or_else(|| "unknown".to_string()),
+        vram_used = r
+            .vram_used_mb
+            .map(|v| format!("{v} MiB"))
+            .unwrap_or_else(|| "unknown".to_string()),
+        rss = r
+            .process_rss_mb
+            .map(|v| format!("{v} MiB"))
+            .unwrap_or_else(|| "unknown".to_string()),
+        slots_ep = r.capabilities.slots_endpoint.as_str(),
+        n_parallel = r
+            .capabilities
+            .n_parallel
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        n_ctx_slot = r
+            .capabilities
+            .n_ctx_per_slot
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        n_ctx_total = r
+            .capabilities
+            .n_ctx_total
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        kv_unified = r
+            .capabilities
+            .kv_unified
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        slot_fields = r.slot_field_names,
+        slot_semantics = r.slot_state_semantics,
+        tokenize = r.capabilities.tokenize.as_str(),
+        reasoning = r.capabilities.reasoning_content.as_str(),
+        enable_thinking = r.capabilities.enable_thinking_param.as_str(),
+        thinking_details = r.thinking_disable_details,
+        tool_calls = r.capabilities.tool_calls.as_str(),
+        tool_details = r.tool_calls_details,
+        chat_schema = r.capabilities.chat_json_schema.as_str(),
+        chat_schema_details = r.chat_json_schema_details,
+        comp_schema = r.capabilities.completion_json_schema.as_str(),
+        comp_schema_details = r.completion_json_schema_details,
+        metrics_ep = r.capabilities.metrics_endpoint.as_str(),
+        dep_section = existing_dep_section,
+    );
+
+    fs::write(path, doc)?;
+    Ok(())
+}

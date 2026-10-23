@@ -1,0 +1,14 @@
+# tools/dep_probe/Cargo.toml
+[workspace]
+
+[package]
+name = "dep_probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+reqwest = { version = "0.12.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+sherpa-onnx = "1.12.23"
+tract-onnx = "0.21.10"

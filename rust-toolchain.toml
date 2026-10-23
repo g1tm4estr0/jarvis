@@ -1,0 +1,5 @@
+# rust-toolchain.toml
+[toolchain]
+channel = "stable"
+targets = ["x86_64-pc-windows-msvc"]
+profile = "default"

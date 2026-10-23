@@ -1,0 +1,55 @@
+# Паспорт совместимости Jarvis (COMPATIBILITY)
+
+Сформировано командой `jarvis doctor`: `2026-10-23T14:47:17.6874219Z`
+
+## 1. Инструментарий и ОС
+
+| Параметр | Значение |
+| :--- | :--- |
+| Версия Rust (`rustc`) | `rustc 1.99.1 (58cf8f9c3 2026-10-13)` |
+| ОС и архитектура | `windows / x86_64` |
+| Версия / commit `llama-server` | `b11553-62a6f74ba (from /props)` |
+| Проверенный API endpoint | `http://127.0.0.1:8080` |
+| Статус `GET /health` | `HTTP 200 ({"status":"ok"})` |
+| Сводка `GET /props` | `total_slots=4, default_n_ctx=8192, model_path=C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf` |
+
+## 2. Модель и аппаратные ресурсы
+
+| Параметр | Значение |
+| :--- | :--- |
+| Идентификатор модели (`/v1/models`) | `C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf` |
+| Локальный путь GGUF | `C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf` |
+| Размер GGUF (байт) | `5680522464` |
+| SHA-256 GGUF | `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8` |
+| VRAM (после загрузки модели, NVML) | `total = 11264 MiB, used = 6111 MiB` |
+| RAM процесса `jarvis.exe` | `35 MiB` |
+
+## 3. Контекст и слоты (`GET /slots`)
+
+| Параметр | Значение |
+| :--- | :--- |
+| Доступность `GET /slots` | `supported` |
+| Число слотов (`n_parallel`) | `4` |
+| Контекст на слот (`n_ctx_per_slot`) | `8192` |
+| Общий контекст (`n_ctx_total`) | `32768` |
+| `kv_unified` | `unknown` |
+| Фактические поля элемента `/slots` | `id, is_processing, n_ctx, speculative` |
+| Семантика состояния слота | `is_processing=Some(Bool(false)), state=None` |
+
+## 4. Проверенные возможности API
+
+| Возможность | Статус | Примечание |
+| :--- | :--- | :--- |
+| Tokenization (`POST /tokenize`) | `supported` | Для `token_budget` этапа 3 |
+| Отдельное поле `reasoning_content` | `supported` | В `/v1/chat/completions` |
+| Отключение thinking (`chat_template_kwargs.enable_thinking`) | `supported` | `chat_template_kwargs.enable_thinking=false suppressed reasoning_content and produced direct content` |
+| Tool calls (`/v1/chat/completions`) | `supported` | `assembled 1 tool call(s)` |
+| `response_format` `json_schema` (`/v1/chat/completions`) | `supported` | `valid JSON returned: {
+  "ok": true
+}` |
+| `json_schema` (`/completion`) | `supported` | `valid JSON from /completion: {"ok": true}` |
+| Metrics (`GET /metrics`) | `unsupported` | Prometheus/серверные метрики |
+
+## 5. Проверка совместной сборки тяжёлых зависимостей (tools/dep_probe)
+
+- Статус: `pending` (заполняется после запуска `cargo build --release` в `tools/dep_probe`).
