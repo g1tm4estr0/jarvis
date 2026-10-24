@@ -53,3 +53,10 @@
 ## 5. Проверка совместной сборки тяжёлых зависимостей (tools/dep_probe)
 
 - Статус: `pending` (заполняется после запуска `cargo build --release` в `tools/dep_probe`).
+## 6. Проверка SQLite (`rusqlite 0.32.1`, `bundled`) — Этап 1A
+
+| Параметр | Значение |
+| :--- | :--- |
+| Источник SQLite | `rusqlite 0.32.1` (`features = ["bundled"]`) |
+| Наличие `ENABLE_FTS5` в `PRAGMA compile_options` | `supported` (проверено автоматически в `storage::migrations::check_fts5_enabled` и тестом `sqlite_writer_readers_migrations_fts5_and_outbox`) |
+| Режим журнала на локальном NTFS | `WAL` (`PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `synchronous = NORMAL`) |

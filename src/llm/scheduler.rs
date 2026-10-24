@@ -124,18 +124,28 @@ impl LlmPermitGate {
             }
         };
 
-        self.execute_with_acquired_permit(
-            permit,
-            metrics_collector,
-            cancel_tracker,
-            req,
-            cancel,
-            &mut on_event,
-        )
-        .await
+        self.run_with_permit(permit, metrics_collector, cancel_tracker, req, cancel, &mut on_event)
+            .await
     }
 
-    async fn execute_with_acquired_permit<F>(
+    /// Новый метод: выполнение уже с захваченным permit (используется планировщиком).
+    pub async fn execute_with_acquired_permit<F>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        metrics_collector: CallMetricsCollector,
+        cancel_tracker: CancelTracker,
+        req: LlmRequest,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<LlmCallMetrics, LlmError>
+    where
+        F: FnMut(&LlmEvent),
+    {
+        self.run_with_permit(permit, metrics_collector, cancel_tracker, req, cancel, on_event)
+            .await
+    }
+
+    async fn run_with_permit<F>(
         &self,
         permit: tokio::sync::OwnedSemaphorePermit,
         mut metrics_collector: CallMetricsCollector,
@@ -151,12 +161,15 @@ impl LlmPermitGate {
         metrics_collector.mark_permit_acquired();
         metrics_collector.mark_request_sent();
 
-        let stream_res = self.backend.stream(req, cancel.clone()).await;
+        // ---- дальше дословно вся «пост-permit» часть старого execute_exclusive ----
+        let stream_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(LlmError::Cancelled),
+            res = self.backend.stream(req, cancel.clone()) => res,
+        };
+
         let mut stream = match stream_res {
-            Ok(s) => {
-                metrics_collector.mark_response_headers();
-                s
-            }
+            Ok(s) => { metrics_collector.mark_response_headers(); s }
             Err(LlmError::Cancelled) => {
                 cancel_tracker.mark(CancelPhase::CancellationRequested, false);
                 cancel_tracker.mark(CancelPhase::ClientStreamClosed, false);
@@ -178,37 +191,36 @@ impl LlmPermitGate {
 
         let mut terminal_error: Option<LlmError> = None;
 
-        while let Some(item) = stream.next().await {
+        loop {
+            if cancel.is_cancelled() {
+                terminal_error = Some(LlmError::Cancelled);
+                break;
+            }
+            let next_item = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => { terminal_error = Some(LlmError::Cancelled); break; }
+                item = stream.next() => item,
+            };
+            let Some(item) = next_item else { break; };
             match item {
                 Ok(ev) => {
                     match &ev {
-                        LlmEvent::ContentDelta(delta) => {
-                            metrics_collector.observe_content_delta(delta);
-                        }
-                        LlmEvent::ReasoningDelta(delta) => {
-                            metrics_collector.observe_reasoning_delta(delta);
-                        }
-                        LlmEvent::ToolCallDelta { .. } => {
-                            metrics_collector.observe_tool_delta();
-                        }
-                        LlmEvent::Usage(u) => {
-                            metrics_collector.observe_usage(
-                                u.prompt_tokens,
-                                u.completion_tokens,
-                                u.reasoning_tokens,
-                            );
-                        }
+                        LlmEvent::ContentDelta(delta) => metrics_collector.observe_content_delta(delta),
+                        LlmEvent::ReasoningDelta(delta) => metrics_collector.observe_reasoning_delta(delta),
+                        LlmEvent::ToolCallDelta { .. } => metrics_collector.observe_tool_delta(),
+                        LlmEvent::Usage(u) => metrics_collector.observe_usage(
+                            u.prompt_tokens, u.completion_tokens, u.reasoning_tokens,
+                        ),
                         LlmEvent::Finished { .. } => {}
-                        LlmEvent::Failed(err) => {
-                            terminal_error = Some(err.clone());
-                        }
+                        LlmEvent::Failed(err) => { terminal_error = Some(err.clone()); }
                     }
                     on_event(&ev);
+                    if cancel.is_cancelled() {
+                        terminal_error = Some(LlmError::Cancelled);
+                        break;
+                    }
                 }
-                Err(err) => {
-                    terminal_error = Some(err);
-                    break;
-                }
+                Err(err) => { terminal_error = Some(err); break; }
             }
         }
 
@@ -216,18 +228,14 @@ impl LlmPermitGate {
             cancel_tracker.mark(CancelPhase::CancellationRequested, false);
             drop(stream);
             cancel_tracker.mark(CancelPhase::ClientStreamClosed, false);
-
             let verified = self.verify_backend_stopped_after_cancel().await;
             if !verified {
-                warn!(
-                    generation_id = %generation_id,
-                    "backend slot stop could not be positively verified via /slots; held permit for grace policy"
-                );
+                warn!(generation_id = %generation_id,
+                    "backend slot stop could not be positively verified via /slots; held permit for grace policy");
             }
             cancel_tracker.mark(CancelPhase::BackendStoppedObserved, verified);
             cancel_tracker.mark(CancelPhase::ResourceAvailable, verified);
             drop(permit);
-
             let metrics = metrics_collector.finalize(cancel_tracker.into_timings());
             log_call_metrics(generation_id, &metrics);
             return Err(LlmError::Cancelled);
@@ -235,15 +243,9 @@ impl LlmPermitGate {
 
         drop(stream);
         drop(permit);
-
         let metrics = metrics_collector.finalize(None);
         log_call_metrics(generation_id, &metrics);
-
-        if let Some(err) = terminal_error {
-            Err(err)
-        } else {
-            Ok(metrics)
-        }
+        if let Some(err) = terminal_error { Err(err) } else { Ok(metrics) }
     }
 
     async fn verify_backend_stopped_after_cancel(&self) -> bool {

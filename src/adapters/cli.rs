@@ -1,27 +1,38 @@
-// src/adapters/cli.rs
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
 use clap::{Parser, Subcommand};
+use tracing::info;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio_util::sync::CancellationToken;
-use tracing::info;
+use std::sync::Arc;
 use crate::config::{AppConfig, LoadedConfig};
-use crate::error::{AppError, LlmError};
+use crate::core::cpu_pool::CpuPool;
+use crate::core::events::UiEvent;
+use crate::core::request::{
+    CancelTarget, Channel, InboundMessage, Priority, RequestState, UserId,
+};
+use crate::core::CoreHandle;
+use crate::error::{AppError, CoreError, LlmError};
 use crate::llm::capabilities::{CapabilityState, LlmCapabilities};
 use crate::llm::client::LlamaHttpClient;
 use crate::llm::protocol::{LlmEvent, LlmRequest};
-use crate::llm::scheduler::LlmPermitGate;
+use crate::llm::scheduler::{LlmPermitGate, LlmScheduler, SlotProfile};
+use tokio_util::sync::CancellationToken;
+use crate::skills::types::EchoReadOnlyTestSkill;
+use crate::storage::db::StorageDb;
 use crate::telemetry::init_telemetry;
 use crate::telemetry::metrics::{sample_current_process_rss_bytes, sample_gpu_vram_used_bytes};
 
+
 #[derive(Debug, Parser)]
-#[command(name = "jarvis", version, about = "Jarvis local assistant CLI (Stage 0)")]
+#[command(name = "jarvis", version, about = "Jarvis local assistant CLI (Stage 1B)")]
 pub struct CliArgs {
     /// Явный путь к конфигурационному файлу TOML
     #[arg(short, long, global = true)]
@@ -89,78 +100,110 @@ async fn run_ask_cmd(
         loaded.app.llm.clone(),
         loaded.secrets.llm_api_key.clone(),
     )?;
-    let gate = LlmPermitGate::with_llama_client(client);
+    let profile = if loaded.app.llm.profile.eq_ignore_ascii_case("B") {
+        SlotProfile::ProfileB
+    } else {
+        SlotProfile::ProfileA
+    };
+    let scheduler = Arc::new(LlmScheduler::with_llama_client(
+        client,
+        &loaded.app.limits,
+        profile,
+    ));
+    let storage = StorageDb::open(loaded.app.storage.clone())?;
+    let cpu_pool = CpuPool::new(loaded.app.cpu_pool.clone())?;
+    let request_timeout = Duration::from_millis(loaded.app.llm.overall_timeout_ms);
+
+    let core = CoreHandle::new(
+        scheduler,
+        storage,
+        cpu_pool,
+        loaded.app.limits.clone(),
+        request_timeout,
+    );
+    core.register_skill(Arc::new(EchoReadOnlyTestSkill::new()));
+
+    let mut ui_rx = core.subscribe();
+    let user_id = UserId::new_v7();
+    let inbound = InboundMessage {
+        channel: Channel::Cli,
+        user: user_id,
+        session: None,
+        text: prompt.to_string(),
+        raw_text: None,
+        voice: None,
+        received_at: jiff::Timestamp::now(),
+    };
 
     let enable_thinking = if no_think { Some(false) } else { None };
-    let req = LlmRequest::new_simple_user(prompt.to_string(), enable_thinking);
-    let cancel = CancellationToken::new();
+    let handle = core
+        .submit_with_options(inbound, Priority::User, None, enable_thinking)
+        .await?;
+    let req_id = handle.id;
+
+    info!(
+        request_id = %req_id,
+        no_think = no_think,
+        prompt_chars = prompt.chars().count(),
+        "submitted CLI ask request via CoreHandle"
+    );
 
     if let Some(delay_ms) = cancel_after_ms {
-        let cancel_clone = cancel.clone();
+        let core_cancel = core.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            cancel_clone.cancel();
+            core_cancel.cancel(CancelTarget::Request(req_id));
         });
     }
 
-    let ctrl_c_cancel = cancel.clone();
+    let core_ctrl_c = core.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            ctrl_c_cancel.cancel();
+            core_ctrl_c.cancel(CancelTarget::Request(req_id));
         }
     });
 
-    info!(
-        generation_id = %req.generation_id,
-        no_think = no_think,
-        prompt_chars = prompt.chars().count(),
-        "starting CLI ask request"
-    );
-
-    let mut reasoning_chars = 0usize;
-    let res = gate
-        .execute_exclusive(req, cancel, |ev| match ev {
-            LlmEvent::ContentDelta(text) => {
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+    // Читаем и печатаем сегменты из шины UiEvent (прошедшие через PassThroughGate)
+    let printer_task = tokio::spawn(async move {
+        loop {
+            match ui_rx.recv().await {
+                Ok(UiEvent::ResponseSegment(seg)) if seg.request == req_id => {
+                    print!("{}", seg.text);
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(UiEvent::RequestState { request, state })
+                    if request == req_id && state.is_terminal() =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
-            LlmEvent::ReasoningDelta(r) => {
-                reasoning_chars += r.chars().count();
-            }
-            LlmEvent::ToolCallDelta { .. }
-            | LlmEvent::Usage(_)
-            | LlmEvent::Finished { .. }
-            | LlmEvent::Failed(_) => {}
-        })
-        .await;
+        }
+    });
 
+    let outcome = handle
+        .rx
+        .await
+        .map_err(|_| AppError::Core(CoreError::Cancelled))?;
+    let _ = tokio::time::timeout(Duration::from_millis(200), printer_task).await;
     println!();
 
-    match res {
-        Ok(metrics) => {
-            eprintln!(
-                "[metrics] warmup={:?} admission={}ms backend_wait={:?}ms ttft={:?}ms first_text={:?}ms first_sentence={:?}ms total={}ms reasoning_chars={} tokens(in={:?}, out={:?}, reason={:?}) rss_mb={:?} vram_mb={:?}",
-                metrics.warmup_state,
-                metrics.admission_wait_ms,
-                metrics.backend_wait_ms,
-                metrics.ttft_ms,
-                metrics.time_to_first_final_text_ms,
-                metrics.time_to_first_sentence_ms,
-                metrics.total_duration_ms,
-                reasoning_chars,
-                metrics.prompt_tokens,
-                metrics.completion_tokens,
-                metrics.reasoning_tokens,
-                metrics.process_rss_bytes.map(|b| b / (1024 * 1024)),
-                metrics.backend_vram_used_bytes.map(|b| b / (1024 * 1024)),
-            );
-            Ok(())
+    let _ = core.shutdown().await;
+
+    match outcome.final_state {
+        RequestState::Completed => Ok(()),
+        RequestState::Cancelled => {
+            eprintln!("[cancelled] operation was cancelled cleanly via CoreHandle");
+            Err(AppError::Core(CoreError::Cancelled))
         }
-        Err(LlmError::Cancelled) => {
-            eprintln!("[cancelled] operation was cancelled cleanly");
-            Err(AppError::Llm(LlmError::Cancelled))
+        _ => {
+            let err = outcome
+                .error
+                .unwrap_or_else(|| CoreError::Storage("request failed".to_string()));
+            Err(AppError::Core(err))
         }
-        Err(err) => Err(AppError::Llm(err)),
     }
 }
 

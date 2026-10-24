@@ -4,5 +4,7 @@ pub mod config;
 pub mod core;
 pub mod error;
 pub mod llm;
+pub mod security;
+pub mod skills;
 pub mod storage;
 pub mod telemetry;

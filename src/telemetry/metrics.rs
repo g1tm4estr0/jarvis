@@ -191,15 +191,15 @@ impl CallMetricsCollector {
 }
 
 pub fn has_completed_utterance(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.chars().count() < 2 {
+    let trimmed_start = text.trim_start();
+    if trimmed_start.trim_end().chars().count() < 2 {
         return false;
     }
-    trimmed.contains('.')
-        || trimmed.contains('!')
-        || trimmed.contains('?')
-        || trimmed.contains('…')
-        || trimmed.contains('\n')
+    trimmed_start.contains('.')
+        || trimmed_start.contains('!')
+        || trimmed_start.contains('?')
+        || trimmed_start.contains('…')
+        || trimmed_start.contains('\n')
 }
 
 pub fn sample_current_process_rss_bytes() -> Option<u64> {
@@ -224,6 +224,7 @@ mod tests {
     fn sentence_boundary_detection() {
         assert!(!has_completed_utterance(""));
         assert!(!has_completed_utterance("Привет"));
+        assert!(!has_completed_utterance("\nПривет"));
         assert!(has_completed_utterance("Привет!"));
         assert!(has_completed_utterance("Готово."));
         assert!(has_completed_utterance("Первая строка\n"));
