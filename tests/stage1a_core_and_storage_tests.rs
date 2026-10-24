@@ -450,7 +450,12 @@ async fn sqlite_writer_readers_migrations_fts5_and_outbox() {
 
     let db = StorageDb::open(cfg.clone()).unwrap();
     assert!(db.migration_report().fts5_enabled);
-    assert_eq!(db.migration_report().current_version, 1);
+
+    let expected = std::fs::read_dir("migrations").unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().map_or(false, |x| x == "sql"))
+        .count();
+    assert_eq!(db.migration_report().current_version, expected as u32);
 
     let limits = sample_limits();
     let user = UserId::new_v7();

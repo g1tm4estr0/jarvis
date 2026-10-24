@@ -74,6 +74,8 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
     #[error("writer queue overloaded (capacity {capacity})")]
     WriterOverloaded { capacity: usize },
     #[error("writer thread closed")]

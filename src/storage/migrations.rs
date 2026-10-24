@@ -12,11 +12,18 @@ pub struct MigrationSpec {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[MigrationSpec] = &[MigrationSpec {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[MigrationSpec] = &[
+    MigrationSpec {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../../migrations/0001_initial.sql"),
+    },
+    MigrationSpec {
+        version: 2,
+        name: "0002_wiki_core",
+        sql: include_str!("../../migrations/0002_wiki_core.sql"),
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedMigrationRecord {
