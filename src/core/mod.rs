@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -61,6 +61,7 @@ struct CoreSharedState {
     publishing_enabled: AtomicBool,
     queue: StdMutex<PrioritySchedulerQueue<DispatchedRequest>>,
     active_requests: StdMutex<HashMap<RequestId, ActiveRequestEntry>>,
+    dispatch_semaphore: Arc<Semaphore>,
     queue_notify: Notify,
     worker_done_notify: Notify,
     scheduler: Arc<LlmScheduler>,
@@ -114,6 +115,7 @@ impl CoreHandle {
             publishing_enabled: AtomicBool::new(true),
             queue: StdMutex::new(queue),
             active_requests: StdMutex::new(HashMap::new()),
+            dispatch_semaphore: Arc::new(Semaphore::new(1)),
             queue_notify: Notify::new(),
             worker_done_notify: Notify::new(),
             scheduler,
@@ -130,7 +132,7 @@ impl CoreHandle {
             worker_handles: StdMutex::new(Vec::new()),
         });
 
-        // Control-путь отмены (дублирует синхронную отмену для асинхронных подписчиков/очистки)
+        // Control-путь отмены
         let inner_ctrl = inner.clone();
         let ctrl_handle = tokio::spawn(async move {
             while let Some(target) = control_rx.recv().await {
@@ -221,14 +223,8 @@ impl CoreHandle {
         let session_id = ctx.session_id;
         let cancel_token = ctx.cancel_token.clone();
 
-        // Переводим в Queued и сохраняем запись запроса в SQLite (короткая транзакция, ответ после COMMIT)
         ctx.transition_to(RequestState::Queued)?;
         let ctx_for_db = ctx.clone();
-        self.inner
-            .storage
-            .execute_write(move |tx| insert_request_from_context_tx(tx, &ctx_for_db))
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let identity = IdentityContext::owner_read_only(user_id, channel, Some(session_id));
         let (done_tx, done_rx) = oneshot::channel();
@@ -240,28 +236,46 @@ impl CoreHandle {
             done_tx,
         };
 
-        // Постановка в приоритетную bounded-очередь
-        let enqueue_res = {
+        // Если исполнитель сейчас свободен и очередь пуста — захватываем слот сразу (fast-path),
+        // иначе ставим запрос в приоритетную bounded-очередь ожидания.
+        let immediate_permit: Option<OwnedSemaphorePermit> = {
             let mut q = self
                 .inner
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            q.enqueue(
-                req_id,
-                user_id,
-                None,
-                priority,
-                coalesce_key,
-                cancel_token.clone(),
-                dispatched,
-            )
+            q.purge_cancelled();
+            if q.total_len() == 0 {
+                self.inner.dispatch_semaphore.clone().try_acquire_owned().ok()
+            } else {
+                None
+            }
         };
 
-        match enqueue_res {
-            Ok(outcome) => {
-                // Если при Speculative был вытеснен старый элемент — завершаем его как Cancelled, чтобы не висел oneshot
-                match outcome {
+        let mut immediate_dispatched: Option<(OwnedSemaphorePermit, DispatchedRequest)> = None;
+
+        if let Some(permit) = immediate_permit {
+            immediate_dispatched = Some((permit, dispatched));
+        } else {
+            let enqueue_res = {
+                let mut q = self
+                    .inner
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.enqueue(
+                    req_id,
+                    user_id,
+                    None,
+                    priority,
+                    coalesce_key,
+                    cancel_token.clone(),
+                    dispatched,
+                )
+            };
+
+            match enqueue_res {
+                Ok(outcome) => match outcome {
                     crate::core::priority_queue::EnqueueOutcome::Coalesced { replaced }
                     | crate::core::priority_queue::EnqueueOutcome::DiscardedOldest {
                         discarded: replaced,
@@ -271,49 +285,20 @@ impl CoreHandle {
                     crate::core::priority_queue::EnqueueOutcome::DeferredRetry {
                         retry_after_ms,
                     } => {
-                        let _ = self
-                            .inner
-                            .storage
-                            .execute_write(move |tx| {
-                                update_request_state_tx(
-                                    tx,
-                                    req_id,
-                                    RequestState::Cancelled,
-                                    None,
-                                    Some("background queue full: deferred retry"),
-                                    None,
-                                )
-                            })
-                            .await;
                         return Err(CoreError::QueueOverloaded {
                             priority: format!("Background(retry_after_{retry_after_ms}ms)"),
                             capacity: self.inner.limits.background_queue_capacity,
                         });
                     }
                     crate::core::priority_queue::EnqueueOutcome::Enqueued => {}
+                },
+                Err(err) => {
+                    return Err(err);
                 }
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                let _ = self
-                    .inner
-                    .storage
-                    .execute_write(move |tx| {
-                        update_request_state_tx(
-                            tx,
-                            req_id,
-                            RequestState::Failed,
-                            None,
-                            Some(&err_str),
-                            None,
-                        )
-                    })
-                    .await;
-                return Err(err);
             }
         }
 
-        // Зарегистрируем в active_requests сразу, чтобы синхронный cancel() находил запрос и в очереди, и в работе
+        // Регистрируем в active_requests до записи в БД, чтобы синхронный cancel() работал в любой момент
         {
             let mut active = self
                 .inner
@@ -327,9 +312,37 @@ impl CoreHandle {
                     user_id,
                     priority,
                     operations: Vec::new(),
-                    cancel_token,
+                    cancel_token: cancel_token.clone(),
                 },
             );
+        }
+
+        // Сохраняем запись запроса в SQLite (короткая транзакция, ответ после COMMIT)
+        if let Err(storage_err) = self
+            .inner
+            .storage
+            .execute_write(move |tx| insert_request_from_context_tx(tx, &ctx_for_db))
+            .await
+        {
+            {
+                let mut q = self
+                    .inner
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                q.cancel(CancelTarget::Request(req_id));
+            }
+            {
+                let mut active = self
+                    .inner
+                    .active_requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active.remove(&req_id);
+            }
+            drop(immediate_dispatched);
+            self.inner.queue_notify.notify_one();
+            return Err(CoreError::Storage(storage_err.to_string()));
         }
 
         if self.inner.publishing_enabled.load(Ordering::SeqCst) {
@@ -343,7 +356,12 @@ impl CoreHandle {
             });
         }
 
-        self.inner.queue_notify.notify_one();
+        if let Some((permit, dispatched_req)) = immediate_dispatched {
+            Self::spawn_dispatched_worker(self.inner.clone(), permit, req_id, dispatched_req);
+        } else {
+            self.inner.queue_notify.notify_one();
+        }
+
         Ok(RequestHandle {
             id: req_id,
             rx: done_rx,
@@ -482,16 +500,7 @@ impl CoreHandle {
     }
 
     fn apply_cancel_immediately(state: &Arc<CoreSharedState>, target: CancelTarget) {
-        // 1. Мгновенно отменяем в рабочей очереди
-        {
-            let mut q = state
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            q.cancel(target);
-        }
-
-        // 2. Мгновенно отменяем среди активных запросов
+        // 1. Взводим CancellationToken у всех подходящих элементов в active_requests
         {
             let active = state
                 .active_requests
@@ -515,7 +524,7 @@ impl CoreHandle {
             }
         }
 
-        // 3. Передаём отмену в LlmScheduler
+        // 2. Передаём отмену в LlmScheduler
         state.scheduler.cancel(target);
         state.queue_notify.notify_waiters();
     }
@@ -556,8 +565,68 @@ impl CoreHandle {
         });
     }
 
+    fn spawn_dispatched_worker(
+        state_for_task: Arc<CoreSharedState>,
+        permit: OwnedSemaphorePermit,
+        req_id: RequestId,
+        dispatched: DispatchedRequest,
+    ) {
+        tokio::spawn(async move {
+            let _permit_guard = permit;
+            let outcome = if dispatched.ctx.cancel_token.is_cancelled() {
+                let mut ctx = dispatched.ctx;
+                let _ = ctx.transition_to(RequestState::Cancelled);
+                let _ = state_for_task
+                    .storage
+                    .execute_write(move |tx| {
+                        update_request_state_tx(
+                            tx,
+                            req_id,
+                            RequestState::Cancelled,
+                            None,
+                            Some("cancelled before execution"),
+                            None,
+                        )
+                    })
+                    .await;
+                RequestOutcome {
+                    request_id: req_id,
+                    final_state: RequestState::Cancelled,
+                    response_text: None,
+                    operations: Vec::new(),
+                    error: Some(CoreError::Cancelled),
+                }
+            } else {
+                state_for_task
+                    .orchestrator
+                    .run_request(
+                        dispatched.ctx,
+                        dispatched.identity,
+                        dispatched.enable_thinking,
+                    )
+                    .await
+            };
+
+            {
+                let mut active = state_for_task
+                    .active_requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active.remove(&req_id);
+            }
+            let _ = dispatched.done_tx.send(outcome);
+            state_for_task.worker_done_notify.notify_waiters();
+            state_for_task.queue_notify.notify_one();
+        });
+    }
+
     async fn dispatcher_loop(state: Arc<CoreSharedState>) {
         loop {
+            let permit = match state.dispatch_semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+
             let next_item = {
                 let mut q = state
                     .queue
@@ -567,56 +636,16 @@ impl CoreHandle {
             };
 
             if let Some(queued) = next_item {
-                let state_for_task = state.clone();
-                tokio::spawn(async move {
-                    let req_id = queued.request_id;
-                    let dispatched = queued.payload;
-                    let outcome = if dispatched.ctx.cancel_token.is_cancelled() {
-                        let mut ctx = dispatched.ctx;
-                        let _ = ctx.transition_to(RequestState::Cancelled);
-                        let _ = state_for_task
-                            .storage
-                            .execute_write(move |tx| {
-                                update_request_state_tx(
-                                    tx,
-                                    req_id,
-                                    RequestState::Cancelled,
-                                    None,
-                                    Some("cancelled before execution"),
-                                    None,
-                                )
-                            })
-                            .await;
-                        RequestOutcome {
-                            request_id: req_id,
-                            final_state: RequestState::Cancelled,
-                            response_text: None,
-                            operations: Vec::new(),
-                            error: Some(CoreError::Cancelled),
-                        }
-                    } else {
-                        state_for_task
-                            .orchestrator
-                            .run_request(
-                                dispatched.ctx,
-                                dispatched.identity,
-                                dispatched.enable_thinking,
-                            )
-                            .await
-                    };
-
-                    {
-                        let mut active = state_for_task
-                            .active_requests
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        active.remove(&req_id);
-                    }
-                    let _ = dispatched.done_tx.send(outcome);
-                    state_for_task.worker_done_notify.notify_waiters();
-                });
+                Self::spawn_dispatched_worker(
+                    state.clone(),
+                    permit,
+                    queued.request_id,
+                    queued.payload,
+                );
                 continue;
             }
+
+            drop(permit);
 
             if !state.accepting_submissions.load(Ordering::SeqCst) {
                 break;
