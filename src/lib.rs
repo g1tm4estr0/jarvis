@@ -8,3 +8,4 @@ pub mod security;
 pub mod skills;
 pub mod storage;
 pub mod telemetry;
+pub mod wiki;

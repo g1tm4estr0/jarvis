@@ -1,124 +1,95 @@
-<!-- docs/FILE_MAP.md -->
-# FILE_MAP (обновлено: этап 1B / done-1b)
+<!-- В шапке docs/FILE_MAP.md обновить строку: -->
+# FILE_MAP (обновлено: этап 2A / done-2a)
 
-## Cargo.toml — workspace с основным пакетом `jarvis` в корне. Статус: done
-- Features: `telegram`, `web-ui`, `voice`, `oww`, `semantic`, `tts-sidecar`
-- Workspace exclude: `tools/dep_probe`, `overlay/src-tauri`
+<!-- После описания migrations/0001_initial.sql добавить: -->
+## migrations/0002_wiki_core.sql — каноническая схема Wiki в SQLite (13 сущностей: `wiki_sources`, `wiki_source_snapshots`, `wiki_source_fragments`, `wiki_pages`, `wiki_page_aliases`, `wiki_page_revisions`, `wiki_claims`, `wiki_claim_evidence`, `wiki_relations`, `wiki_compilation_jobs`, `wiki_compilation_checkpoints`, `wiki_summary_dependencies`, `wiki_markdown_imports`, `wiki_sync_conflicts`). Статус: done
 
-## rust-toolchain.toml — проверенная версия Rust (`stable`, `x86_64-pc-windows-msvc`). Статус: done
-## .gitignore — исключает секреты, данные, модели, записи, кэши. Статус: done
-## README.md — запуск и границы возможностей. Статус: done
-## config/default.toml — несекретные настройки, лимиты очередей, CPU-пула и SQLite по умолчанию. Статус: done
-## migrations/0001_initial.sql — начальная схема SQLite (`schema_metadata`, `sessions`, `requests`, `operations`, `operation_events`, `approvals`, `durable_jobs`, `outbox`). Статус: done
+<!-- В секции src/lib.rs добавить: -->
+- `pub mod wiki;`
 
-## src/lib.rs — экспорт модулей библиотеки `jarvis`. Статус: done
-- `pub mod adapters;`
-- `pub mod config;`
-- `pub mod core;`
-- `pub mod error;`
-- `pub mod llm;`
-- `pub mod security;`
-- `pub mod skills;`
-- `pub mod storage;`
-- `pub mod telemetry;`
+<!-- В секции src/config.rs в структуру AppConfig добавить поле: -->
+- `pub wiki: WikiConfig` (`#[serde(default)]`)
 
-## src/main.rs — точка входа бинарника `jarvis` и инициализация Tokio runtime. Статус: done
-- `fn main() -> anyhow::Result<()>`
+<!-- Добавить секции модулей Wiki перед разделом "Планируемые файлы": -->
+## src/wiki/mod.rs — фасад подсистемы Wiki, `WikiConfig` и `WikiEngine`. Статус: done
+- `pub mod markdown_export; pub mod models; pub mod pipeline; pub mod privacy; pub mod provenance; pub mod repository;`
+- `pub use crate::skills::types::VerificationState; pub use models::*;`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WikiConfig { pub wiki_dir: PathBuf, pub frontmatter_schema_version: u32, pub atomic_replace_max_retries: u32, pub atomic_replace_initial_backoff_ms: u64, pub max_source_bytes: usize, pub backup_retention_days: u32 }`
+- `#[derive(Clone)] pub struct WikiEngine`
+- `impl WikiEngine { pub fn new(storage: StorageDb, entity_locks: EntityLockManager, config: WikiConfig) -> Self; pub fn config(&self) -> &WikiConfig; pub fn wiki_dir(&self) -> &Path; pub fn storage(&self) -> &StorageDb; pub fn entity_locks(&self) -> &EntityLockManager; pub async fn run_deterministic_ingest(&self, input: DeterministicIngestInput, cancel_token: CancellationToken) -> Result<PipelineOutcome, StorageError>; pub async fn flush_pending_markdown_exports(&self, limit: usize, cancel_token: CancellationToken) -> Result<usize, StorageError>; }`
 
-## src/error.rs — общие категории ошибок конфигурации, LLM, ядра, хранилища и приложения. Статус: done
-- `#[derive(Debug, Error)] pub enum ConfigError { Io { path: String, source: std::io::Error }, Parse { path: String, source: toml::de::Error }, Validation { field: &'static str, reason: String }, Contradiction(String) }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)] pub enum LlmError { Transport(String), Protocol(String), Timeout { phase: String, elapsed_ms: u64 }, Cancelled, BackendUnavailable(String), ContextOverflow { requested_tokens: Option<u32>, limit_tokens: Option<u32>, details: String }, UnsupportedCapability(String) }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)] pub enum CoreError { QueueOverloaded { priority: String, capacity: usize }, InvalidStateTransition { from: String, to: String }, Cancelled, Expired, CpuPool(String), ResourceRejected(String), MaxRestartsExceeded { max_restarts: u32 }, ApprovalsUnavailable, Llm(LlmError), Storage(String) }`
-- `#[derive(Debug, Error)] pub enum StorageError { Sqlite(rusqlite::Error), Io(std::io::Error), WriterOverloaded { capacity: usize }, WriterClosed, MigrationChecksumMismatch { version: u32, expected: String, actual: String }, MissingCompileOption(String), NotFound { entity: &'static str, id: String }, Conflict(String) }`
-- `#[derive(Debug, Error)] pub enum AppError { Config(ConfigError), Llm(LlmError), Core(CoreError), Storage(StorageError), Io(std::io::Error) }`
+## src/wiki/models.rs — канонические модели 13 сущностей Wiki, оси верификации/актуальности, закрытый `RelationType` и стадии конвейера. Статус: done
+- Newtype IDs над `Uuid` (v7): `SourceId`, `SnapshotId`, `FragmentId`, `PageId`, `RevisionId`, `ClaimId`, `EvidenceId`, `RelationId`, `CompilationJobId`, `CheckpointId`, `SummaryDependencyId`, `MarkdownImportId`, `SyncConflictId`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum SourceKind { User, LocalDocument, Web, MarkdownImport }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum PrivacyClassification { Standard, PersonalExplicitConsent, RestrictedLocalOnly }`
+- `pub struct Source`, `pub struct SourceSnapshot`, `pub struct FragmentLocator`, `pub struct SourceFragment`, `pub struct Page`, `pub struct PageRevision`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum FreshnessStatus { Current, Stale, Superseded, Unknown }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum VerificationBasis { None, OwnerPreferenceOrDecision { rationale: String }, VerifiedFragment { fragment_id: FragmentId, rationale: String }, DisputedEvidence { summary: String } }`
+- `pub struct Claim`, `pub enum EvidenceRole { Supports, Contradicts, Mentions }`, `pub enum EvidenceLinkMethod { DeterministicInput, ExactQuoteMatch, ManualCurated }`, `pub struct ClaimEvidence`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum RelationType { RelatedTo, DependsOn, SupportedBy, Contradicts, Supersedes, DecidedInProject, DescribesProcedure }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum RelationEndpointKind { Page, Claim }`
+- `pub struct Relation`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)] pub enum PipelineStage { Stage1ReceiveSource = 1, Stage2SnapshotHashDedup = 2, Stage3FindAffectedPages = 3, Stage4ExtractCandidateClaims = 4, Stage5AnalyzeContradictionsAndFreshness = 5, Stage6PrepareStagedPatch = 6, Stage7VerifyLinksProvenanceSchema = 7, Stage8CommitAcceptedRevision = 8, Stage9IndexesAndOutboxPublish = 9 }`
+- `pub enum CompilationJobStatus { Running, Completed, Failed, Cancelled, ConflictBlocked }`
+- `pub struct CompilationJob`, `pub struct CompilationCheckpoint`, `pub struct SummaryDependency`, `pub struct MarkdownImport`, `pub struct SyncConflict`
+- `pub struct DeterministicClaimSpec`, `pub struct DeterministicIngestInput`, `pub struct PipelineOutcome`
 
-## src/config.rs — чтение и валидация конфигурации, разделение секретов. Статус: done
-- `pub const DEFAULT_CONFIG_PATH: &str`
-- `pub const DEFAULT_SECRETS_PATH: &str`
-- `#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)] pub struct TokenBudget { pub input: u32, pub output: u32, pub reasoning: u32, pub tool_result: u32, pub total: u32 }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct AppConfig { pub llm: LlmConfig, pub limits: LimitsConfig, pub cpu_pool: CpuPoolConfig, pub storage: StorageConfig, pub telemetry: TelemetryConfig, pub paths: PathsConfig }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct LlmConfig { pub base_url: String, pub declared_ctx: u32, pub profile: String, pub model_gguf_path: Option<PathBuf>, pub llama_server_exe: Option<PathBuf>, pub connect_timeout_ms: u64, pub read_timeout_ms: u64, pub overall_timeout_ms: u64, pub cancel_grace_timeout_ms: u64, pub max_sse_event_bytes: usize, pub max_response_bytes: usize }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct LimitsConfig { pub admission_queue_capacity: usize, pub control_queue_capacity: usize, pub active_interactive_queue_capacity: usize, pub user_queue_capacity: usize, pub speculative_queue_capacity: usize, pub background_queue_capacity: usize, pub aging_promote_after_streak: u32, pub max_bg_restarts_without_progress: u32, pub max_tool_steps: u32, pub max_identical_failed_args: u32, pub max_tool_result_bytes: usize, pub max_input_tokens: u32, pub max_output_tokens: u32, pub max_reasoning_tokens: u32, pub max_tool_result_tokens: u32, pub total_budget_tokens: u32, pub tokio_worker_threads: usize }`
-- `impl LimitsConfig { pub fn default_token_budget(&self) -> TokenBudget; }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct CpuPoolConfig { pub short_workers: usize, pub heavy_workers: usize, pub short_queue_capacity: usize, pub heavy_queue_capacity: usize }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct StorageConfig { pub db_path: PathBuf, pub writer_queue_capacity: usize, pub reader_pool_size: usize, pub busy_timeout_ms: u64, pub enable_wal: bool, pub wal_autocheckpoint_pages: u32, pub max_wal_size_bytes: u64 }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct TelemetryConfig { pub log_level: String, pub log_dir: PathBuf, pub log_prompts: bool }`
-- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct PathsConfig { pub cache_dir: PathBuf, pub compatibility_doc_path: PathBuf }`
-- `#[derive(Clone, Default, Deserialize, PartialEq, Eq)] pub struct SecretsConfig { pub llm_api_key: Option<String>, pub telegram_bot_token: Option<String> }`
-- `#[derive(Debug, Clone)] pub struct LoadedConfig { pub config_path: PathBuf, pub app: AppConfig, pub secrets: SecretsConfig }`
-- `impl AppConfig { pub fn load(explicit_path: Option<&Path>, secrets_path: Option<&Path>) -> Result<LoadedConfig, ConfigError>; pub fn validate(&self) -> Result<(), ConfigError>; pub fn to_effective_non_secret_toml(&self) -> Result<String, toml::ser::Error>; }`
-- `impl SecretsConfig { pub fn validate(&self) -> Result<(), ConfigError>; }`
+## src/wiki/provenance.rs — хеширование SHA-256, поиск точных фрагментов, проверка оснований `VerificationState::Supported` (N12) и нормализация связей. Статус: done
+- `pub fn normalize_line_endings(input: &str) -> String`
+- `pub fn compute_content_sha256(text: &str) -> String`
+- `pub fn validate_origin_uri(kind: SourceKind, origin_uri: &str) -> Result<String, StorageError>`
+- `pub fn locate_exact_fragment(snapshot_id: SnapshotId, snapshot_normalized_text: &str, quote: &str, section_anchor: Option<String>) -> Result<SourceFragment, StorageError>`
+- `pub fn resolve_claim_verification(source_kind: SourceKind, spec: &DeterministicClaimSpec, verified_fragment_id: FragmentId) -> Result<(VerificationState, VerificationBasis), StorageError>`
+- `pub fn validate_and_normalize_relation(relation_type: RelationType, source_kind: RelationEndpointKind, source_id: Uuid, target_kind: RelationEndpointKind, target_id: Uuid) -> Result<(RelationType, RelationEndpointKind, Uuid, RelationEndpointKind, Uuid), StorageError>`
 
-## src/core/mod.rs — точка входа модуля `core` и `CoreHandle`. Статус: done
-- `pub mod cpu_pool; pub mod entity_lock; pub mod events; pub mod orchestrator; pub mod priority_queue; pub mod request; pub mod resources; pub mod shutdown;`
-- `#[derive(Clone)] pub struct CoreHandle`
-- `impl CoreHandle { pub fn new(scheduler: Arc<LlmScheduler>, storage: StorageDb, cpu_pool: CpuPool, limits: LimitsConfig, request_timeout: Duration) -> Self; pub fn register_skill(&self, skill: Arc<dyn Skill>); pub fn entity_locks(&self) -> &EntityLockManager; pub fn cpu_pool(&self) -> &CpuPool; pub fn storage(&self) -> &StorageDb; pub fn owned_children(&self) -> &OwnedChildRegistry; pub async fn submit(&self, msg: InboundMessage) -> Result<RequestHandle, CoreError>; pub async fn submit_with_options(&self, msg: InboundMessage, priority: Priority, coalesce_key: Option<String>, enable_thinking: Option<bool>) -> Result<RequestHandle, CoreError>; pub fn cancel(&self, target: CancelTarget); pub async fn decide_approval(&self, _decision: ApprovalDecision) -> Result<(), CoreError>; pub fn subscribe(&self) -> broadcast::Receiver<UiEvent>; pub async fn shutdown(&self) -> Result<ShutdownReport, CoreError>; }`
-- Каналы: `tokio::sync::broadcast::channel(admission_queue_capacity.max(64))` для `UiEvent`; `tokio::sync::mpsc::channel(control_queue_capacity.max(16))` для control-пути отмены.
+## src/wiki/privacy.rs — фильтрация секретов/токенов, обнаружение prompt injection в источниках (N2), контроль согласия и каскадное удаление приватных данных. Статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct PrivacyPurgeReport { pub purged_source_id: Option<SourceId>, pub purged_page_id: Option<PageId>, pub redacted_snapshots: usize, pub deleted_fragments: usize, pub deleted_claims: usize, pub invalidated_summaries: Vec<PageId>, pub removed_markdown_files: Vec<String>, pub backup_retention_until_rfc3339: String }`
+- `pub fn detect_secret_or_credential(text: &str) -> Option<&'static str>`
+- `pub fn detect_prompt_injection_signals(text: &str) -> bool`
+- `pub fn validate_ingest_privacy(source_kind: SourceKind, origin_uri: &str, raw_content: &str, markdown_body: &str, privacy: PrivacyClassification, explicit_user_consent: bool, max_source_bytes: usize) -> Result<(), StorageError>`
+- `pub fn can_include_in_external_search_query(privacy: PrivacyClassification) -> bool`
+- `pub fn purge_page_and_propagate_tx(tx: &mut Transaction<'_>, page_id: PageId, wiki_dir: &Path, backup_retention_days: u32) -> Result<PrivacyPurgeReport, StorageError>`
+- `pub fn redact_source_snapshots_tx(tx: &mut Transaction<'_>, source_id: SourceId, backup_retention_days: u32) -> Result<PrivacyPurgeReport, StorageError>`
 
-## src/core/request.rs — `RequestContext`, Uuid v7 IDs, `Priority`, `InboundMessage`, автомат `RequestState`. Статус: done
-- `RequestId`, `SessionId`, `UserId`, `GenerationId`, `OperationId`, `JobId`, `VoiceSessionId`
-- `Channel`, `Priority`, `AudioFormat`, `VoiceMeta`, `InboundMessage`, `CancelTarget`, `RequestState`, `OperationOutcome`, `ToolLoopBudget`, `TextSource`, `RequestOutcome`, `RequestHandle`, `RequestContext`
+## src/wiki/repository.rs — SQLite-запросы для снимков, фрагментов, страниц, ревизий, утверждений, связей, чекпоинтов, зависимостей сводок и конфликтов. Статус: done
+- `pub fn upsert_source_tx(...) -> Result<SourceId, StorageError>`
+- `pub fn insert_or_get_snapshot_tx(...) -> Result<(SourceSnapshot, bool), StorageError>`
+- `pub fn insert_or_get_fragment_tx(...) -> Result<SourceFragment, StorageError>`
+- `pub fn find_affected_pages_simplified(...) -> Result<Vec<PageId>, StorageError>`
+- `pub fn get_page(conn: &Connection, page_id: PageId) -> Result<Option<Page>, StorageError>`
+- `pub fn get_page_revision(conn: &Connection, revision_id: RevisionId) -> Result<Option<PageRevision>, StorageError>`
+- `pub fn get_or_create_compilation_job_tx(...) -> Result<CompilationJob, StorageError>`
+- `pub fn get_checkpoint(...) -> Result<Option<CompilationCheckpoint>, StorageError>`
+- `pub fn save_checkpoint_tx(...) -> Result<CompilationCheckpoint, StorageError>`
+- `pub fn update_job_status_tx(...) -> Result<(), StorageError>`
+- `pub fn insert_claim_and_evidence_tx(...) -> Result<(), StorageError>`
+- `pub fn list_claims_for_page(conn: &Connection, page_id: PageId) -> Result<Vec<Claim>, StorageError>`
+- `pub fn insert_relation_tx(...) -> Result<Relation, StorageError>`
+- `pub fn list_all_relations(conn: &Connection) -> Result<Vec<Relation>, StorageError>`
+- `pub fn register_summary_dependency_tx(...) -> Result<SummaryDependency, StorageError>`
+- `pub fn invalidate_dependent_summaries_tx(tx: &mut Transaction<'_>, source_page_id: PageId, new_source_revision_number: u64) -> Result<Vec<PageId>, StorageError>`
+- `pub fn insert_sync_conflict_tx(...) -> Result<SyncConflict, StorageError>`
+- `pub fn list_unresolved_conflicts(conn: &Connection, page_id: PageId) -> Result<Vec<SyncConflict>, StorageError>`
+- `pub fn get_fragment(conn: &Connection, fragment_id: FragmentId) -> Result<Option<SourceFragment>, StorageError>`
 
-## src/core/events.rs — типизированные события конвейера (`UiEvent`, `VoiceState`, `WakeSource`, реэкспорт `ResponseSegment`). Статус: done
-- `pub use crate::skills::types::{ResponseSegment, SpeechPolicy, VerificationState};`
-- `VoiceState`, `WakeSource`, `SystemLevel`, `UiEvent`
+## src/wiki/markdown_export.rs — YAML-frontmatter (ADR-0002), санитизация имён Windows и атомарный экспорт в `data/wiki/` с защитой ручных правок. Статус: done
+- `pub const OUTBOX_TOPIC_MARKDOWN_EXPORT: &str`
+- `pub struct MarkdownFrontmatter`, `pub struct MarkdownOutboxPayload`, `pub enum MarkdownExportResult`
+- `pub fn render_markdown_with_frontmatter(fm: &MarkdownFrontmatter, markdown_body: &str) -> String`
+- `pub fn parse_markdown_frontmatter(raw_file_content: &str) -> Result<(MarkdownFrontmatter, String), StorageError>`
+- `pub fn sanitize_windows_markdown_filename(slug_or_title: &str) -> Result<String, StorageError>`
+- `pub fn ntfs_paths_equal(a: &str, b: &str) -> bool`
+- `pub fn export_markdown_file_atomic(wiki_dir: &Path, payload: &MarkdownOutboxPayload, max_retries: u32, initial_backoff_ms: u64) -> Result<MarkdownExportResult, StorageError>`
 
-## src/core/priority_queue.rs — пятиклассовая приоритетная очередь с aging/fairness, coalescing и мгновенной отменой. Статус: done
-- `QueueCapacities`, `EnqueueOutcome<T>`, `QueueClassMetrics`, `QueuedItem<T>`, `PrioritySchedulerQueue<T>`
+## src/wiki/pipeline.rs — детерминированный возобновляемый конвейер компиляции Wiki (стадии 1–3, 7–9) и публикация из `outbox`. Статус: done
+- `pub async fn run_deterministic_pipeline(engine: &WikiEngine, input: DeterministicIngestInput, cancel_token: CancellationToken) -> Result<PipelineOutcome, StorageError>`
+- `pub async fn flush_markdown_outbox(engine: &WikiEngine, limit: usize, cancel_token: CancellationToken) -> Result<usize, StorageError>`
 
-## src/core/cpu_pool.rs — ограниченный пул CPU-потоков (`Short` / `Heavy`) с кооперативной и непрерываемой отменой. Статус: done
-- `CpuTaskClass`, `CpuPool`
-
-## src/core/resources.rs — контроль допуска задач по системной RAM и RSS процесса. Статус: done
-- `ResourceLimits`, `ResourceSnapshot`, `ResourceGovernor`
-
-## src/core/entity_lock.rs — внутрипроцессная сериализация сущностей по ключу и ревизии со стабильным порядком блокировки. Статус: done
-- `#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub struct EntityKey { pub namespace: String, pub entity_id: String }`
-- `pub struct EntityLockGuard` (`key`, `current_revision`, `verify_expected`, `sync_and_verify_db_revision`, `advance_revision`, `set_revision`, `release_before_approval`)
-- `pub struct MultiEntityLockGuard` (`get`, `get_mut`, `keys_in_lock_order`, `advance_all`)
-- `#[derive(Clone, Default)] pub struct EntityLockManager` (`new`, `lock_one`, `lock_many`, `execute_versioned_db_mutation`)
-
-## src/core/orchestrator.rs — оркестратор жизненного цикла запроса и явных шагов tool loop. Статус: done
-- `#[derive(Clone)] pub struct Orchestrator`
-- `impl Orchestrator { pub fn new(scheduler: Arc<LlmScheduler>, storage: StorageDb, policy: SecurityPolicy, gate: PassThroughGate, limits: LimitsConfig, ui_tx: broadcast::Sender<UiEvent>) -> Self; pub fn register_skill(&self, skill: Arc<dyn Skill>); pub fn get_skill(&self, name: &str) -> Option<Arc<dyn Skill>>; pub async fn run_request(&self, ctx: RequestContext, identity: IdentityContext, enable_thinking: Option<bool>) -> RequestOutcome; }`
-
-## src/core/shutdown.rs — последовательное завершение работы без убийства внешнего `llama-server`. Статус: done
-- `#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct ShutdownReport { pub admission_closed: bool, pub cancelled_background_requests: usize, pub marked_incomplete_requests: usize, pub marked_incomplete_operations: usize, pub terminated_owned_processes: usize, pub writer_closed: bool }`
-- `#[derive(Clone, Default)] pub struct OwnedChildRegistry` (`new`, `register_owned_child`, `terminate_all_owned`)
-- `pub async fn mark_incomplete_records_on_shutdown(storage: &StorageDb) -> Result<(usize, usize), CoreError>`
-
-## src/security/mod.rs, src/security/identity.rs, src/security/approvals.rs, src/security/policy.rs — базовая политика безопасности. Статус: done
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum TrustSource { OwnerAuthenticated, LocalProcess, UntrustedExternalContent, SkillInstruction }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct IdentityContext { pub user: UserId, pub channel: Channel, pub session: Option<SessionId>, pub trust_source: TrustSource, pub granted_capabilities: BTreeSet<Capability> }`
-- `impl IdentityContext { pub fn owner_read_only(user: UserId, channel: Channel, session: Option<SessionId>) -> Self; pub fn empty(user: UserId, channel: Channel, session: Option<SessionId>, trust_source: TrustSource) -> Self; pub fn with_capabilities(user: UserId, channel: Channel, session: Option<SessionId>, trust_source: TrustSource, granted: impl IntoIterator<Item = Capability>) -> Self; pub fn has_capability(&self, cap: &Capability) -> bool; pub fn try_grant_from_source(&mut self, caller_source: TrustSource, cap: Capability) -> Result<(), PolicyError>; }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum ApprovalVote { Approve, Reject }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ApprovalDecision { pub operation: OperationId, pub user: UserId, pub vote: ApprovalVote, pub nonce: Uuid, pub decided_at: jiff::Timestamp }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum Capability { ReadLocalState, ReadWiki, WriteWiki, DeleteWiki, NetworkSearch, NetworkFetch, ExecuteMutatingSkill, NotifyExternal }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ApprovalRequired { pub capability: Capability, pub target_summary: String, pub arguments_hash_sha256: String, pub effect_summary: String }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct Denied { pub capability: Capability, pub reason: String }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum PolicyDecision { Allow, ApprovalRequired(ApprovalRequired), Denied(Denied) }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)] pub enum PolicyError { Denied { capability: Capability, reason: String }, ApprovalRequiredBlocked { capability: Capability, summary: String }, UntrustedPolicyModification { source: TrustSource } }`
-- `#[derive(Debug, Clone, Default)] pub struct SecurityPolicy` (`stage1_read_only`, `compute_args_sha256`, `evaluate`, `enforce_stage1`)
-
-## src/skills/mod.rs, src/skills/types.rs, src/skills/gate.rs — канонические типы сегментов ответа, трейт `Skill` и временный `PassThroughGate`. Статус: partial (расширяется на этапе 5A/5B)
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum VerificationState { Unverified, Assumption, Supported, Disputed }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum SpeechPolicy { LowRiskStreaming, VerifyBeforeSpeak, TextOnly }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ResponseSegment { pub request: RequestId, pub generation: GenerationId, pub sequence: u32, pub text: String, pub verification_state: VerificationState, pub speech_policy: SpeechPolicy }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum SkillRiskClass { ReadOnly, MutatingRequiresApproval }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SkillDescriptor { pub name: String, pub description: String, pub required_capability: Capability, pub risk_class: SkillRiskClass, pub read_only: bool, pub parameters_json_schema: Value }`
-- `#[derive(Debug, Clone)] pub struct SkillContext { pub request_id: RequestId, pub operation_id: OperationId, pub user_id: UserId, pub session_id: SessionId, pub cancel_token: CancellationToken }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SkillExecutionOutput { pub content: String, pub contains_external_claims: bool }`
-- `pub trait Skill: Send + Sync { fn descriptor(&self) -> &SkillDescriptor; fn validate_args(&self, raw_json: &str) -> Result<Value, String>; fn execute<'a>(&'a self, validated_args: Value, ctx: SkillContext) -> Pin<Box<dyn Future<Output = Result<SkillExecutionOutput, CoreError>> + Send + 'a>>; }`
-- `pub struct EchoReadOnlyTestSkill`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GateMode { LowRiskConversational, FactualWithSourcesOrCitations, CodeOrStructuredText }`
-- `#[derive(Debug, Clone, Default)] pub struct PassThroughGate` (`new_demo_profile`, `filter_segment`)
-
-## src/telemetry/*, src/llm/*, src/storage/*, src/adapters/* — модули телеметрии, LLM, SQLite и CLI (`ask` работает через `CoreHandle`). Статус: done
-## tests/llm_stream_tests.rs, tests/stage1a_core_and_storage_tests.rs, tests/stage1b_control_loop_tests.rs — интеграционные тесты этапов 0, 1A и 1B. Статус: done
+## tests/stage2a_wiki_core_tests.rs — интеграционные тесты части 2A. Статус: done
 
 ---
 
 ## Планируемые файлы следующих частей (`planned`)
-- Части 2A: `src/wiki/mod.rs`, `src/wiki/models.rs`, `src/wiki/ingest.rs`, `src/wiki/provenance.rs`, `src/wiki/stemmer.rs`, `src/wiki/retriever.rs`, миграция `migrations/0002_wiki_core.sql`.
-- Следующих этапов: `src/storage/backup.rs`, `src/llm/prompt_builder.rs`, `src/llm/token_budget.rs`, `src/wiki/*` (2B), `src/web/*`, `src/skills/*` (5A/5B), `src/jobs/*`, `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `src/voice/*`.
+- Этапа 3: `src/wiki/stemmer.rs`, `src/wiki/retriever.rs`, `src/llm/token_budget.rs`, `src/llm/prompt_builder.rs`, миграция FTS5 `migrations/0003_wiki_fts5.sql`.
+- Следующих этапов: `src/storage/backup.rs`, `src/wiki/*` (2B: стадии 4–7 с LLM, импорт Markdown, пересборка сводок), `src/web/*`, `src/skills/*` (5A/5B), `src/jobs/*`, `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `src/voice/*`.
 - `planned (вне v1, кода нет)`: почта, соцсети, другие мессенджеры.

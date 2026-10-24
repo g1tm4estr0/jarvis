@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
+use crate::wiki::WikiConfig;
 
 pub const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
 pub const DEFAULT_SECRETS_PATH: &str = "config/secrets.toml";
@@ -26,6 +27,8 @@ pub struct AppConfig {
     pub cpu_pool: CpuPoolConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub wiki: WikiConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -411,6 +414,16 @@ impl AppConfig {
                 reason: "storage capacities, timeouts, and WAL limits must be > 0".to_string(),
             });
         }
+        if self.wiki.wiki_dir.as_os_str().is_empty()
+            || self.wiki.frontmatter_schema_version == 0
+            || self.wiki.max_source_bytes == 0
+        {
+            return Err(ConfigError::Validation {
+                field: "wiki.*",
+                reason: "wiki_dir, frontmatter_schema_version, and max_source_bytes must be valid"
+                    .to_string(),
+            });
+        }
 
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
@@ -540,6 +553,7 @@ mod tests {
             },
             cpu_pool: CpuPoolConfig::default(),
             storage: StorageConfig::default(),
+            wiki: WikiConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),
@@ -604,3 +618,11 @@ mod tests {
         assert!(dbg.contains("***REDACTED***"));
     }
 }
+
+// [wiki]
+// wiki_dir = "data/wiki"
+// frontmatter_schema_version = 1
+// atomic_replace_max_retries = 5
+// atomic_replace_initial_backoff_ms = 25
+// max_source_bytes = 2097152
+// backup_retention_days = 14

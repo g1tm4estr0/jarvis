@@ -1,21 +1,23 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после части 1B (Этап 1 завершён)
+# HANDOFF после части 2A (Следующий этап по §11 — Этап 3)
 Сделано:
-- `src/core/entity_lock.rs`: `EntityKey`, `EntityLockManager` (стабильный порядок мульти-блокировки, сверка ревизии с SQLite, освобождение до подтверждения).
-- `src/security/*`: `IdentityContext`, `TrustSource`, `Capability`, `PolicyDecision`, `SecurityPolicy` (deny-by-default, запрет эскалации из недоверенного текста, блокировка мутаций до 5B) и `ApprovalDecision`.
-- `src/skills/types.rs` и `src/skills/gate.rs`: `VerificationState`, `SpeechPolicy`, `ResponseSegment`, трейт `Skill`, `EchoReadOnlyTestSkill` и демо-профиль `PassThroughGate`.
-- `src/core/orchestrator.rs`: явный цикл `Preparing -> WaitingForLlm -> Generating -> WaitingForTool/AwaitingApproval -> Verifying -> Responding -> Completed` с лимитами шагов, повторов ошибочных аргументов и размера результата.
-- `src/core/shutdown.rs` и `CoreHandle` в `src/core/mod.rs`: bounded `submit`, неблокирующий `cancel` через control-путь, `decide_approval` (`ApprovalsUnavailable`), `subscribe` (`broadcast::Receiver<UiEvent>`), `shutdown`.
-- `src/adapters/cli.rs` (`ask` переведён на `CoreHandle`) и `tests/stage1b_control_loop_tests.rs`.
-Не сделано (предмет этапа 2A):
-- Каноническая схема Wiki в SQLite (`0002_wiki_core.sql`), `ingest` снимков сырья с хешем, `provenance`, русская нормализация/Snowball (`stemmer`) и поиск (`retriever`: точные ID/алиасы -> FTS5 -> граф).
-Ветка/тег: `stage-1b` → `main` / `done-1b`.
+- `migrations/0002_wiki_core.sql` и `src/wiki/models.rs`: 13 канонических сущностей Wiki, оси `VerificationState` / `FreshnessStatus`, закрытый `RelationType`, `PipelineStage`.
+- `src/wiki/provenance.rs`: SHA-256 (`content_hash`/`fragment_hash`), точные байтовые координаты `SourceFragment`, проверка основания для `Supported` (инвариант N12) и нормализация симметричных связей.
+- `src/wiki/privacy.rs`: отклонение секретов/токенов/паролей и сырых случайных ответов, контроль согласия `PersonalExplicitConsent`, маркировка сигналов prompt injection (инвариант N2), каскадное удаление страницы и редактирование снимков.
+- `src/wiki/repository.rs` и `src/wiki/pipeline.rs`: детерминированный возобновляемый конвейер (стадии 1–3 с упрощённым поиском и 7–9 с `CompilationCheckpoint`), проверка `base_revision` под `EntityLockManager`, транзакционная инвалидация зависимых сводок (`SummaryDependency -> stale`) и постановка `outbox` в стадии 8.
+- `src/wiki/markdown_export.rs`: YAML-frontmatter (ADR-0002), санитизация имён Windows (`CON`/`NUL`), атомарный экспорт через temp-файл с защитой от затирания ручных правок на диске (`SyncConflict`).
+- `tests/stage2a_wiki_core_tests.rs`: интеграционные тесты всех сценариев части 2A.
+Не сделано (предмет этапа 3 и части 2B):
+- Этап 3: русская нормализация + Snowball (`src/wiki/stemmer.rs`), индекс FTS5 + графовый ретривер (`src/wiki/retriever.rs`), `llm::token_budget` (`/tokenize`) и `llm::prompt_builder`.
+- Часть 2B (после 6.5A по §11): стадии 4–7 с LLM (9B JSON-схемы), импорт ручных правок Markdown и пересборка сводок.
+Ветка/тег: `stage-2a` → `main` / `done-2a`.
 Принятые ADR:
-- `ADR-0001` (`docs/adr/0001-sqlite-migrations.md`): собственный runner миграций SQLite с таблицей `schema_metadata` и проверкой SHA-256.
+- `ADR-0001` (`docs/adr/0001-sqlite-migrations.md`): собственный runner миграций SQLite с `schema_metadata` и SHA-256.
+- `ADR-0002` (`docs/adr/0002-wiki-frontmatter.md`): плоский YAML-frontmatter для совместимости с Obsidian без внешних YAML-крейтов.
 Ловушки:
-- Не держать `EntityLockGuard` и LLM permit во время ожидания инструмента или подтверждения (инварианты N8, N9).
-- `jiff::Timestamp` сериализуется через `crate::core::request::jiff_timestamp_serde`.
-Первый шаг следующей части (2A):
-- Прочитать `docs/FILE_MAP.md` и спецификацию этапа 2 (`2.md`), спроектировать миграцию `0002_wiki_core.sql` и каркас `src/wiki/*`.
-Файлы, которые нужно прислать целиком в следующей части (2A):
-- `2.md`, `src/storage/migrations.rs`, `docs/FILE_MAP.md`, `docs/HANDOFF.md`.
+- Не менять `last_exported_hash` вне успешного экспорта `outbox`, чтобы не потерять обнаружение конкурентных ручных правок на диске.
+- Пометка зависимых сводок `is_stale = 1` выполняется строго в той же транзакции SQLite, где принимается новая `PageRevision` (стадия 8).
+Первый шаг следующей части (Этап 3):
+- Прочитать `Ядро.md`, `3.md` (спецификацию этапа 3), `docs/FILE_MAP.md` и `docs/HANDOFF.md`, составить план.
+Файлы, которые нужно прислать целиком в начале Этапа 3:
+- Спецификацию этапа 3 (`3.md`), `docs/FILE_MAP.md`, `docs/HANDOFF.md`, `docs/IMPLEMENTATION_STATUS.md`.
