@@ -240,6 +240,16 @@ fn priority_queue_overflow_coalescing_cancel_and_aging_fairness() {
     assert_eq!(q.pop_next().unwrap().payload, "u2");
 }
 
+struct ActiveStreamGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct MockControlledBackend {
     active: Arc<AtomicUsize>,
     max_active: Arc<AtomicUsize>,
@@ -259,34 +269,36 @@ impl LlmBackend for MockControlledBackend {
         Box::pin(async move {
             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
             max_active.fetch_max(cur, Ordering::SeqCst);
+            let guard = ActiveStreamGuard { active };
 
-            let s = stream::unfold((0u32, active, cancel), move |(step, active, cancel)| async move {
-                if step == 0 {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            active.fetch_sub(1, Ordering::SeqCst);
-                            Some((Err(LlmError::Cancelled), (2, active, cancel)))
+            let s = stream::unfold(
+                (0u32, guard, cancel),
+                move |(step, guard, cancel)| async move {
+                    if step == 0 {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                Some((Err(LlmError::Cancelled), (2, guard, cancel)))
+                            }
+                            _ = tokio::time::sleep(delay) => {
+                                Some((
+                                    Ok(LlmEvent::ContentDelta("ответ".to_string())),
+                                    (1, guard, cancel),
+                                ))
+                            }
                         }
-                        _ = tokio::time::sleep(delay) => {
-                            Some((
-                                Ok(LlmEvent::ContentDelta("ответ".to_string())),
-                                (1, active, cancel),
-                            ))
-                        }
+                    } else if step == 1 {
+                        Some((
+                            Ok(LlmEvent::Finished {
+                                reason: FinishReason::Stop,
+                                tool_calls: Vec::new(),
+                            }),
+                            (2, guard, cancel),
+                        ))
+                    } else {
+                        None
                     }
-                } else if step == 1 {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    Some((
-                        Ok(LlmEvent::Finished {
-                            reason: FinishReason::Stop,
-                            tool_calls: Vec::new(),
-                        }),
-                        (2, active, cancel),
-                    ))
-                } else {
-                    None
-                }
-            });
+                },
+            );
 
             Ok(Box::pin(s) as LlmEventStream)
         })

@@ -126,17 +126,6 @@ impl<T> SubQueue<T> {
 }
 
 /// Пятиклассовая приоритетная очередь с aging/fairness и мгновенной отменой.
-///
-/// Гарантии (п. 3 этапа 1):
-/// - `Control` и `ActiveInteractive` всегда обслуживаются без задержки;
-///   формальное равенство (aging) никогда не ставит `Background` впереди `ActiveInteractive`.
-/// - При непрерывном потоке обычных запросов `User` после `aging_promote_after_streak`
-///   подряд выданных элементов `User`/`Speculative` один непустой шаг `Background` (Wiki)
-///   получает квоту продвижения, чтобы Wiki не голодала бесконечно.
-/// - Пользовательские запросы (`ActiveInteractive`, `User`) никогда не теряются молча:
-///   при переполнении возвращается `Err(CoreError::QueueOverloaded)`.
-/// - Спекулятивные (`Speculative`) поддерживают coalescing по ключу или вытеснение самого старого.
-/// - Фоновые (`Background`) при переполнении получают `Ok(EnqueueOutcome::DeferredRetry)`.
 pub struct PrioritySchedulerQueue<T> {
     control: SubQueue<T>,
     active_interactive: SubQueue<T>,
@@ -219,7 +208,6 @@ impl<T> PrioritySchedulerQueue<T> {
 
         match priority {
             Priority::Speculative => {
-                // Coalescing по ключу, если такой элемент уже ждёт в очереди:
                 if let Some(ref key) = item.coalesce_key {
                     if let Some(existing_slot) = sq
                         .items
@@ -238,7 +226,6 @@ impl<T> PrioritySchedulerQueue<T> {
                     }
                 }
 
-                // Если очередь Speculative полна — вытесняем самый старый спекулятивный запрос:
                 if sq.items.len() >= sq.metrics.capacity {
                     if let Some(oldest) = sq.items.pop_front() {
                         oldest.cancel_token.cancel();
@@ -259,7 +246,6 @@ impl<T> PrioritySchedulerQueue<T> {
                 Ok(EnqueueOutcome::Enqueued)
             }
             Priority::Background => {
-                // Для фона при заполнении — явный сигнал отложенного повтора (без блокировки и без паники):
                 if sq.items.len() >= sq.metrics.capacity {
                     sq.metrics.total_rejected_or_deferred =
                         sq.metrics.total_rejected_or_deferred.saturating_add(1);
@@ -274,7 +260,6 @@ impl<T> PrioritySchedulerQueue<T> {
                 Ok(EnqueueOutcome::Enqueued)
             }
             Priority::Control | Priority::ActiveInteractive | Priority::User => {
-                // Для управляющих и пользовательских запросов молчаливая потеря запрещена:
                 if sq.items.len() >= sq.metrics.capacity {
                     sq.metrics.total_rejected_or_deferred =
                         sq.metrics.total_rejected_or_deferred.saturating_add(1);
@@ -292,8 +277,6 @@ impl<T> PrioritySchedulerQueue<T> {
         }
     }
 
-    /// Неблокирующая отмена элементов в очередях по `CancelTarget`.
-    /// Активирует их `CancellationToken` и сразу удаляет из очередей.
     pub fn cancel(&mut self, target: CancelTarget) -> usize {
         let mut total_cancelled = 0usize;
         let queues = [
@@ -332,21 +315,37 @@ impl<T> PrioritySchedulerQueue<T> {
             total_cancelled = total_cancelled.saturating_add(removed);
         }
 
+        if self.background.items.is_empty() {
+            self.non_bg_streak = 0;
+        }
+
         total_cancelled
     }
 
     pub fn purge_cancelled(&mut self) -> usize {
-        self.control.purge_cancelled()
+        let purged = self.control.purge_cancelled()
             + self.active_interactive.purge_cancelled()
             + self.user.purge_cancelled()
             + self.speculative.purge_cancelled()
-            + self.background.purge_cancelled()
+            + self.background.purge_cancelled();
+        if self.background.items.is_empty() {
+            self.non_bg_streak = 0;
+        }
+        purged
     }
 
-    /// Выбирает следующий элемент с учётом:
-    /// 1) безусловного приоритета `Control` и `ActiveInteractive` (не страдают от aging);
-    /// 2) защиты `Background` от бесконечного голодания при длинной серии `User`/`Speculative`.
+    /// Выбирает следующий элемент:
+    /// 1) `Control` и `ActiveInteractive` всегда идут первыми без задержки;
+    /// 2) если в `Background` реально ждут задачи, то каждые `aging_promote_after_streak`
+    ///    выдач `ActiveInteractive`/`User`/`Speculative` (при пустом `ActiveInteractive`)
+    ///    продвигается 1 задача `Background`. Если `Background` пуст, `non_bg_streak` = 0.
     pub fn pop_next(&mut self) -> Option<QueuedItem<T>> {
+        self.background.purge_cancelled();
+        let bg_waiting = !self.background.items.is_empty();
+        if !bg_waiting {
+            self.non_bg_streak = 0;
+        }
+
         // 1. Control всегда первый
         if let Some(item) = self.control.pop_valid() {
             return Some(item);
@@ -354,16 +353,15 @@ impl<T> PrioritySchedulerQueue<T> {
 
         // 2. ActiveInteractive никогда не уступает фону ради формального равенства
         if let Some(item) = self.active_interactive.pop_valid() {
-            self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            if bg_waiting {
+                self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            }
             return Some(item);
         }
 
-        // 3. Проверка aging: если нет ActiveInteractive, а серия обычных User/Speculative
-        // достигла порога и в Background есть живые элементы — пропускаем один шаг Background
-        self.background.purge_cancelled();
-        if self.non_bg_streak >= self.aging_promote_after_streak
-            && !self.background.items.is_empty()
-        {
+        // 3. Проверка aging: если нет ActiveInteractive, в Background ждут элементы
+        // и серия достигла порога — продвигаем один шаг Background
+        if bg_waiting && self.non_bg_streak >= self.aging_promote_after_streak {
             if let Some(bg_item) = self.background.pop_valid() {
                 self.non_bg_streak = 0;
                 return Some(bg_item);
@@ -372,13 +370,17 @@ impl<T> PrioritySchedulerQueue<T> {
 
         // 4. Обычные пользовательские запросы
         if let Some(item) = self.user.pop_valid() {
-            self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            if bg_waiting {
+                self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            }
             return Some(item);
         }
 
         // 5. Спекулятивная подготовка
         if let Some(item) = self.speculative.pop_valid() {
-            self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            if bg_waiting {
+                self.non_bg_streak = self.non_bg_streak.saturating_add(1);
+            }
             return Some(item);
         }
 
@@ -391,8 +393,6 @@ impl<T> PrioritySchedulerQueue<T> {
         None
     }
 
-    /// Проверяет, есть ли ожидающие интерактивные или пользовательские запросы
-    /// (используется планировщиком LLM перед каждым шагом Wiki).
     pub fn has_pending_user_work(&mut self) -> bool {
         self.active_interactive.purge_cancelled();
         self.user.purge_cancelled();

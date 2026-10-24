@@ -948,6 +948,7 @@ dependencies = [
  "clap",
  "futures",
  "jiff",
+ "log",
  "nvml-wrapper",
  "proptest",
  "reqwest",

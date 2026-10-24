@@ -1,9 +1,12 @@
 // src/core/events.rs
 use serde::{Deserialize, Serialize};
-use crate::core::request::{
-    Channel, GenerationId, OperationId, OperationOutcome, RequestId, RequestState, VoiceSessionId,
-};
 
+use crate::core::request::{
+    Channel, OperationId, OperationOutcome, RequestId, RequestState, VoiceSessionId,
+};
+pub use crate::skills::types::{ResponseSegment, SpeechPolicy, VerificationState};
+
+/// Состояние голосового конвейера (Ядро §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceState {
     Disabled,
@@ -19,6 +22,7 @@ pub enum VoiceState {
     DeviceError,
 }
 
+/// Источник срабатывания ключевого слова (Ядро §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeSource {
     AsrText,
@@ -26,6 +30,7 @@ pub enum WakeSource {
     Both,
 }
 
+/// Уровень системного уведомления в `UiEvent::System`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SystemLevel {
     Info,
@@ -33,31 +38,7 @@ pub enum SystemLevel {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VerificationState {
-    Unverified,
-    Assumption,
-    Supported,
-    Disputed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SpeechPolicy {
-    LowRiskStreaming,
-    VerifyBeforeSpeak,
-    TextOnly,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResponseSegment {
-    pub request: RequestId,
-    pub generation: GenerationId,
-    pub sequence: u32,
-    pub text: String,
-    pub verification_state: VerificationState,
-    pub speech_policy: SpeechPolicy,
-}
-
+/// События шины UI/адаптеров (Ядро §6; команды и отмена идут НЕ через broadcast).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiEvent {
     VoiceState {
@@ -82,6 +63,7 @@ pub enum UiEvent {
         request: RequestId,
         state: RequestState,
     },
+    /// Публикуется строго после `skills::gate` (Ядро §6).
     ResponseSegment(ResponseSegment),
     ApprovalRequested {
         operation: OperationId,
