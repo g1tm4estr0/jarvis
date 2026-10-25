@@ -528,10 +528,13 @@ pub async fn run_deterministic_pipeline(
                 for &(rel_type, sk, sid, tk, tid) in &inp.relations {
                     insert_relation_tx(tx, rel_type, sk, sid, tk, tid)?;
                 }
-
                 // В ТОЙ ЖЕ ТРАНЗАКЦИИ (п. 5 стадия 8 и п. 7): помечаем существующие зависимые сводки stale
                 let invalidated_summaries =
                     invalidate_dependent_summaries_tx(tx, page_id, new_rev_num)?;
+
+                // В ТОЙ ЖЕ ТРАНЗАКЦИИ (Этап 3, п. 1): согласованно обновляем локальный FTS5-индекс разделов
+                let normalizer = crate::wiki::stemmer::RussianNormalizer::new();
+                let _ = crate::wiki::retriever::sync_page_fts_index_tx(tx, page_id, &normalizer)?;
 
                 // В ТОЙ ЖЕ ТРАНЗАКЦИИ: ставим задачу экспорта Markdown в outbox
                 let outbox_payload = MarkdownOutboxPayload {
@@ -1600,6 +1603,10 @@ pub async fn run_llm_ingest_pipeline(
                 // В ТОЙ ЖЕ ТРАНЗАКЦИИ: помечаем зависимые сводки stale и ставим экспорт в outbox
                 let invalidated_summaries =
                     invalidate_dependent_summaries_tx(tx, page_id, new_rev_num)?;
+
+                // В ТОЙ ЖЕ ТРАНЗАКЦИИ (Этап 3, п. 1): согласованно обновляем локальный FTS5-индекс разделов
+                let normalizer = crate::wiki::stemmer::RussianNormalizer::new();
+                let _ = crate::wiki::retriever::sync_page_fts_index_tx(tx, page_id, &normalizer)?;
 
                 let outbox_payload = MarkdownOutboxPayload {
                     page_id,

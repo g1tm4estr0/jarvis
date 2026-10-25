@@ -7,6 +7,9 @@ pub mod pipeline;
 pub mod privacy;
 pub mod provenance;
 pub mod repository;
+pub mod retriever;
+pub mod semantic;
+pub mod stemmer;
 pub mod summaries;
 
 use std::path::{Path, PathBuf};
@@ -21,8 +24,20 @@ use crate::storage::db::StorageDb;
 
 pub use crate::skills::types::VerificationState;
 pub use models::*;
+pub use retriever::{
+    ContextCandidates, ContextItem, ContextProvenance, FtsColumnWeights, IndexLagStatus,
+    RetrievalConfig, SelectionReason, WikiRetriever,
+};
+pub use semantic::{
+    QueryEmbeddingCache, QueryEmbeddingCacheKey, SemanticDocumentInput, SemanticHit, SemanticIndex,
+    SemanticIndexVersion,
+};
+pub use stemmer::{
+    NormalizedTextOutput, NormalizedToken, ProtectedSegmentKind, RussianNormalizer,
+    NORMALIZER_VERSION,
+};
 
-/// Конфигурация подсистемы Wiki (части 2A и 2B).
+/// Конфигурация подсистемы Wiki (части 2A, 2B и 3).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WikiConfig {
@@ -85,7 +100,7 @@ impl Default for WikiConfig {
     }
 }
 
-/// Основной сервис компиляции, хранения, синхронизации Markdown и сводок Wiki (Этапы 2A + 2B).
+/// Основной сервис компиляции, хранения, синхронизации Markdown, сводок и поиска Wiki (Этапы 2A + 2B + 3).
 #[derive(Clone)]
 pub struct WikiEngine {
     storage: StorageDb,
@@ -116,6 +131,15 @@ impl WikiEngine {
 
     pub fn entity_locks(&self) -> &EntityLockManager {
         &self.entity_locks
+    }
+
+    /// Создаёт экземпляр `WikiRetriever` поверх хранилища этого движка Wiki.
+    pub fn retriever(
+        &self,
+        retrieval_config: RetrievalConfig,
+        semantic: Option<Arc<dyn SemanticIndex>>,
+    ) -> WikiRetriever {
+        WikiRetriever::new(self.storage.clone(), retrieval_config, semantic)
     }
 
     /// Выполняет детерминированный конвейер (стадии 1–3, 7–9) с поддержкой возобновления по чекпоинту.

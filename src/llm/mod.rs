@@ -2,8 +2,10 @@
 pub mod capabilities;
 pub mod client;
 pub mod output_parser;
+pub mod prompt_builder;
 pub mod protocol;
 pub mod scheduler;
+pub mod token_budget;
 
 use std::pin::Pin;
 use futures::Stream;
