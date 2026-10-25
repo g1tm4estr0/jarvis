@@ -54,3 +54,27 @@ log_prompts = false
 [paths]
 cache_dir = "data/cache"
 compatibility_doc_path = "docs/COMPATIBILITY.md"
+
+[web]
+default_deadline_ms = 8000
+max_parallel_queries = 3
+fast_max_sources = 5
+standard_max_sources = 10
+research_max_sources = 16
+default_max_evidence_tokens = 1536
+
+[web.searxng]
+enabled = true
+base_url = "http://127.0.0.1:8888"
+default_language = "ru"
+categories = ["general"]
+safesearch = 0
+request_timeout_ms = 3500
+max_retries = 1
+rate_limit_per_sec = 5
+
+[web.duckduckgo_html]
+enabled = false
+endpoint_url = "https://html.duckduckgo.com/html/"
+request_timeout_ms = 4000
+min_interval_ms = 1100

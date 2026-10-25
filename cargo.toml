@@ -50,6 +50,7 @@ tracing = "0.1.41"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }
 unicode-normalization = "0.1.24"
+url = "2.5.8"
 uuid = { version = "1.12.1", features = ["v7", "serde"] }
 
 [dev-dependencies]

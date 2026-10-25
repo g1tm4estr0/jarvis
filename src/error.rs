@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::web::types::WebError;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file '{path}': {source}")]
@@ -110,6 +112,8 @@ pub enum AppError {
     Core(#[from] CoreError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Web(#[from] WebError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

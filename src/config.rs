@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
+use crate::web::types::WebConfig;
 use crate::wiki::WikiConfig;
 
 pub const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
@@ -29,6 +30,7 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     #[serde(default)]
     pub wiki: WikiConfig,
+    pub web: WebConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -424,6 +426,10 @@ impl AppConfig {
                     .to_string(),
             });
         }
+        self.web.validate().map_err(|e| ConfigError::Validation {
+            field: "web.*",
+            reason: e.to_string(),
+        })?;
 
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
@@ -554,6 +560,7 @@ mod tests {
             cpu_pool: CpuPoolConfig::default(),
             storage: StorageConfig::default(),
             wiki: WikiConfig::default(),
+            web: WebConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),
