@@ -46,6 +46,7 @@ fn create_test_wiki_engine() -> (TempDir, WikiEngine) {
         atomic_replace_initial_backoff_ms: 10,
         max_source_bytes: 512 * 1024,
         backup_retention_days: 14,
+        ..Default::default()
     };
 
     let engine = WikiEngine::new(storage, EntityLockManager::new(), wiki_cfg);

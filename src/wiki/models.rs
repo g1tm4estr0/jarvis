@@ -465,7 +465,7 @@ pub struct DeterministicIngestInput {
     pub relations: Vec<(RelationType, RelationEndpointKind, Uuid, RelationEndpointKind, Uuid)>,
 }
 
-/// Итог работы детерминированного конвейера части 2A.
+/// Итог работы конвейера компиляции Wiki (2A и 2B).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineOutcome {
     pub job_id: CompilationJobId,
@@ -478,4 +478,155 @@ pub struct PipelineOutcome {
     pub invalidated_summary_pages: Vec<PageId>,
     pub conflict: Option<SyncConflict>,
     pub exported_to_disk: bool,
+}
+
+// ────────────────────────────────────────────────────────
+// ТИПЫ ЧАСТИ 2B: LLM-ИЗВЛЕЧЕНИЕ, ИМПОРТ MARKDOWN, СВОДКИ
+// ────────────────────────────────────────────────────────
+
+/// Метрики качества фоновых LLM-шагов на фикстурах и в работе (п. «LLM-извлечение для 9B-модели»).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmStepMetrics {
+    pub total_llm_calls: u32,
+    pub valid_json_first_try: u32,
+    pub repaired_json_count: u32,
+    pub failed_json_count: u32,
+    pub total_quotes_checked: u32,
+    pub exact_substring_quotes_passed: u32,
+    pub elapsed_ms: u64,
+}
+
+impl LlmStepMetrics {
+    pub fn valid_json_ratio(&self) -> f64 {
+        if self.total_llm_calls == 0 {
+            1.0
+        } else {
+            (self.valid_json_first_try + self.repaired_json_count) as f64
+                / self.total_llm_calls as f64
+        }
+    }
+
+    pub fn exact_quote_ratio(&self) -> f64 {
+        if self.total_quotes_checked == 0 {
+            1.0
+        } else {
+            self.exact_substring_quotes_passed as f64 / self.total_quotes_checked as f64
+        }
+    }
+}
+
+/// Вход для полного 9-стадийного конвейера с фоновым LLM-извлечением (часть 2B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmIngestInput {
+    pub idempotency_key: String,
+    pub source_kind: SourceKind,
+    pub origin_uri: String,
+    pub raw_content: String,
+    pub published_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub parser_version: String,
+    pub privacy: PrivacyClassification,
+    pub explicit_user_consent: bool,
+    pub target_page_id: Option<PageId>,
+    pub target_page_slug: String,
+    pub target_page_title: String,
+    pub target_page_aliases: Vec<String>,
+    pub expected_base_revision: Option<u64>,
+    /// Является ли источник прямым заявлением владельца о его личном предпочтении или проектном решении.
+    pub is_owner_preference_or_decision: bool,
+}
+
+/// Отношение нового утверждения к существующему при бинарной проверке пары (стадия 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PairRelationVerdict {
+    Supports,
+    Contradicts,
+    Unrelated,
+}
+
+/// Проверенный результат бинарного сравнения пары утверждений (стадия 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedPairComparison {
+    pub candidate_claim_index: usize,
+    pub existing_claim_id: ClaimId,
+    pub verdict: PairRelationVerdict,
+    pub exact_quote: String,
+    pub supersedes_existing: bool,
+}
+
+/// Подготовленный патч страницы на стадии 6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedPagePatch {
+    pub target_page_slug: String,
+    pub target_page_title: String,
+    pub updated_markdown_body: String,
+    pub summary_note: String,
+}
+
+/// Результат импорта одного Markdown-файла из `data/wiki/` (п. 6, импорт).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkdownFileImportStatus {
+    /// Файл совпадает с собственным последним экспортом — пропуск.
+    SkippedOwnExport,
+    /// Файл переименован на диске без изменения содержимого; `markdown_rel_path` обновлён, `page_id` сохранён.
+    RenamedInPlace {
+        page_id: PageId,
+        old_rel_path: String,
+        new_rel_path: String,
+    },
+    /// Ручная правка принята: создана кандидатная и принятая ревизия.
+    ImportedManualEdit {
+        import_id: MarkdownImportId,
+        page_id: PageId,
+        candidate_revision_id: RevisionId,
+        committed_revision_number: u64,
+    },
+    /// Конкурентная ручная правка на устаревшей базе — записан `SyncConflict` с diff, знания не затёрты.
+    ConflictRecorded {
+        import_id: MarkdownImportId,
+        page_id: PageId,
+        conflict_id: SyncConflictId,
+        unified_diff: String,
+    },
+}
+
+/// Сводный отчёт периодического сканирования каталога `data/wiki/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownScanReport {
+    pub scanned_files: usize,
+    pub skipped_own_exports: usize,
+    pub renamed_pages: Vec<(PageId, String, String)>,
+    pub imported_revisions: Vec<(PageId, RevisionId)>,
+    pub conflicts: Vec<SyncConflictId>,
+    /// Страницы, чьи `.md`-проекции отсутствуют на диске (знания в SQLite сохранены).
+    pub missing_projection_pages: Vec<PageId>,
+}
+
+/// Спецификация создания материализованной страницы-сводки (п. 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummarySpec {
+    pub summary_page_id: Option<PageId>,
+    pub summary_slug: String,
+    pub summary_title: String,
+    pub source_page_ids: Vec<PageId>,
+    pub custom_markdown_body: Option<String>,
+}
+
+/// Представление сводки при чтении с явной маркировкой устаревания (п. 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryReadView {
+    pub page: Page,
+    pub revision: PageRevision,
+    /// Если `true`, сводка устарела и НЕ может выдаваться как гарантированно актуальная без пометки.
+    pub is_stale: bool,
+    pub stale_source_pages: Vec<PageId>,
+    pub marked_markdown_body: String,
+}
+
+/// Отчёт о фоновой пересборке устаревших сводок.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryRebuildReport {
+    pub rebuilt_summary_pages: Vec<(PageId, u64)>,
+    pub skipped_up_to_date: usize,
 }

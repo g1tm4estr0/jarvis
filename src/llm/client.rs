@@ -155,6 +155,9 @@ impl LlamaHttpClient {
         if let Some(top_p) = req.options.top_p {
             body["top_p"] = json!(top_p);
         }
+        if let Some(seed) = req.options.seed {
+            body["seed"] = json!(seed);
+        }
         if let Some(enable_thinking) = req.options.enable_thinking {
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": enable_thinking
