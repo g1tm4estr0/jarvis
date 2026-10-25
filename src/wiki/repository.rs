@@ -9,8 +9,8 @@ use crate::error::StorageError;
 use crate::skills::types::VerificationState;
 use crate::wiki::models::{
     CheckpointId, Claim, ClaimEvidence, ClaimId, CompilationCheckpoint, CompilationJob,
-    CompilationJobId, CompilationJobStatus, EvidenceLinkMethod, EvidenceRole,
-    FragmentId, FragmentLocator, FreshnessStatus, Page, PageId, PageRevision, PipelineStage,
+    CompilationJobId, CompilationJobStatus, EvidenceLinkMethod, EvidenceRole, FragmentId,
+    FragmentLocator, FreshnessStatus, Page, PageId, PageRevision, PipelineStage,
     PrivacyClassification, Relation, RelationId, RevisionId, SnapshotId, SourceFragment, SourceId,
     SourceKind, SourceSnapshot, SummaryDependency, SummaryDependencyId, SyncConflict,
     SyncConflictId, VerificationBasis,
@@ -161,10 +161,7 @@ pub fn insert_or_get_fragment_tx(
     Ok(candidate.clone())
 }
 
-/// Упрощённый детерминированный поиск затронутых страниц (Стадия 3 в части 2A, п. 5):
-/// 1) точное совпадение по `target_page_id` (если задан);
-/// 2) точное совпадение по `slug` или `wiki_page_aliases` (регистронезависимо);
-/// 3) подстрочное вхождение заголовка/алиасов существующих страниц в текст источника или наоборот.
+/// Упрощённый детерминированный поиск затронутых страниц (Стадия 3 в части 2A, п. 5).
 pub fn find_affected_pages_simplified(
     conn: &Connection,
     target_page_id: Option<PageId>,
@@ -227,7 +224,6 @@ pub fn find_affected_pages_simplified(
         }
     }
 
-    // Подстрочный поиск по заголовкам и текстам текущих принятых ревизий
     let content_lower = raw_content.to_lowercase();
     let title_lower = target_title.trim().to_lowercase();
 
@@ -534,10 +530,6 @@ pub fn update_job_status_tx(
 }
 
 /// Записывает утверждение (`Claim`) и его связь с фрагментом (`ClaimEvidence`).
-/// Если `supersedes_claim_id` указан, помечает старое утверждение `FreshnessStatus::Superseded`
-/// и добавляет связь `RelationType::Supersedes`.
-/// Если `evidence_role == EvidenceRole::Contradicts`, помечает противоречащие текущие утверждения
-/// по тому же `(page_id, subject)` как `VerificationState::Disputed`.
 pub fn insert_claim_and_evidence_tx(
     tx: &mut Transaction<'_>,
     claim: &Claim,
@@ -616,7 +608,6 @@ pub fn insert_claim_and_evidence_tx(
     }
 
     if evidence.role == EvidenceRole::Contradicts {
-        // Помечаем предыдущие утверждения по тому же subject на этой странице как Disputed
         let mut stmt = tx.prepare(
             "SELECT claim_id FROM wiki_claims
              WHERE page_id = ?1 AND lower(subject) = lower(?2) AND claim_id != ?3
@@ -752,7 +743,7 @@ pub fn insert_relation_tx(
     })
 }
 
-/// Читает все связи `Relation` в хранилище (для проверки отсутствия дублей и направления).
+/// Читает все связи `Relation` в хранилище.
 pub fn list_all_relations(conn: &Connection) -> Result<Vec<Relation>, StorageError> {
     let mut stmt = conn.prepare(
         "SELECT relation_id, relation_type, source_kind, source_id, target_kind, target_id, created_at
@@ -832,8 +823,7 @@ pub fn register_summary_dependency_tx(
     })
 }
 
-/// Помечает существующие зависимые сводки `stale` в той же транзакции, где принимается новая ревизия `source_page_id` (Стадия 8, п. 5 и п. 7).
-/// При отсутствии сводок операция ничего не меняет и возвращает пустой вектор.
+/// Помечает существующие зависимые сводки `stale` в той же транзакции, где принимается новая ревизия `source_page_id`.
 pub fn invalidate_dependent_summaries_tx(
     tx: &mut Transaction<'_>,
     source_page_id: PageId,
@@ -1008,4 +998,292 @@ fn u8_to_stage(v: u8) -> PipelineStage {
         8 => PipelineStage::Stage8CommitAcceptedRevision,
         _ => PipelineStage::Stage9IndexesAndOutboxPublish,
     }
+}
+
+// ────────────────────────────────────────────────────────
+// ЗАПРОСЫ ЧАСТИ 2B: ИМПОРТ MARKDOWN, ПЕРЕИМЕНОВАНИЯ, СВОДКИ
+// ────────────────────────────────────────────────────────
+
+/// Читает все неудалённые страницы Wiki (`is_deleted = 0`).
+pub fn list_active_pages(conn: &Connection) -> Result<Vec<Page>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT page_id FROM wiki_pages
+         WHERE is_deleted = 0
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let s = row?;
+        if let Ok(pid) = PageId::parse_str(&s) {
+            ids.push(pid);
+        }
+    }
+    drop(stmt);
+
+    let mut pages = Vec::with_capacity(ids.len());
+    for pid in ids {
+        if let Some(p) = get_page(conn, pid)? {
+            pages.push(p);
+        }
+    }
+    Ok(pages)
+}
+
+/// Читает страницу по `slug` (регистронезависимо).
+pub fn get_page_by_slug(conn: &Connection, slug: &str) -> Result<Option<Page>, StorageError> {
+    let pid_opt: Option<String> = conn
+        .query_row(
+            "SELECT page_id FROM wiki_pages WHERE lower(slug) = lower(?1) AND is_deleted = 0",
+            [slug.trim()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match pid_opt {
+        Some(s) => {
+            let pid = PageId::parse_str(&s)
+                .map_err(|e| StorageError::Conflict(format!("invalid page_id UUID: {e}")))?;
+            get_page(conn, pid)
+        }
+        None => Ok(None),
+    }
+}
+
+/// Обновляет относительный путь файла Markdown-проекции (`markdown_rel_path`) при переименовании на диске,
+/// сохраняя стабильный `page_id` неизменным (п. 6: «Переименование файла не меняет page_id»).
+pub fn update_page_markdown_path_tx(
+    tx: &mut Transaction<'_>,
+    page_id: PageId,
+    new_rel_path: &str,
+) -> Result<(), StorageError> {
+    let now_str = Timestamp::now().to_string();
+    tx.execute(
+        "UPDATE wiki_pages
+         SET markdown_rel_path = ?2,
+             updated_at = ?3
+         WHERE page_id = ?1",
+        params![page_id.to_string(), new_rel_path, now_str],
+    )?;
+    Ok(())
+}
+
+/// Создаёт кандидатную (`accepted = 0`) ревизию страницы из ручной правки Markdown (п. 6).
+pub fn insert_candidate_page_revision_tx(
+    tx: &mut Transaction<'_>,
+    page_id: PageId,
+    base_revision_number: Option<u64>,
+    candidate_revision_number: u64,
+    title: &str,
+    markdown_body: &str,
+    content_hash: &str,
+    schema_version: u32,
+) -> Result<PageRevision, StorageError> {
+    let revision_id = RevisionId::new_v7();
+    let now = Timestamp::now();
+    tx.execute(
+        "INSERT INTO wiki_page_revisions (
+            revision_id, page_id, revision_number, base_revision_number,
+            title, markdown_body, content_hash, schema_version,
+            accepted, created_by_job_id, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9)",
+        params![
+            revision_id.to_string(),
+            page_id.to_string(),
+            candidate_revision_number as i64,
+            base_revision_number.map(|n| n as i64),
+            title,
+            markdown_body,
+            content_hash,
+            schema_version,
+            now.to_string()
+        ],
+    )?;
+
+    Ok(PageRevision {
+        revision_id,
+        page_id,
+        revision_number: candidate_revision_number,
+        base_revision_number,
+        title: title.to_string(),
+        markdown_body: markdown_body.to_string(),
+        content_hash: content_hash.to_string(),
+        schema_version,
+        accepted: false,
+        created_by_job_id: None,
+        created_at: now,
+    })
+}
+
+/// Записывает событие импорта Markdown в таблицу `wiki_markdown_imports`.
+pub fn insert_markdown_import_tx(
+    tx: &mut Transaction<'_>,
+    page_id: PageId,
+    file_rel_path: &str,
+    observed_file_hash: &str,
+    base_revision_number: Option<u64>,
+    candidate_revision_id: Option<RevisionId>,
+    status: &str,
+) -> Result<crate::wiki::models::MarkdownImport, StorageError> {
+    let import_id = crate::wiki::models::MarkdownImportId::new_v7();
+    let now = Timestamp::now();
+    tx.execute(
+        "INSERT INTO wiki_markdown_imports (
+            import_id, page_id, file_rel_path, observed_file_hash,
+            base_revision_number, candidate_revision_id, status, imported_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            import_id.to_string(),
+            page_id.to_string(),
+            file_rel_path,
+            observed_file_hash,
+            base_revision_number.map(|n| n as i64),
+            candidate_revision_id.map(|r| r.to_string()),
+            status,
+            now.to_string()
+        ],
+    )?;
+
+    Ok(crate::wiki::models::MarkdownImport {
+        import_id,
+        page_id,
+        file_rel_path: file_rel_path.to_string(),
+        observed_file_hash: observed_file_hash.to_string(),
+        base_revision_number,
+        candidate_revision_id,
+        status: status.to_string(),
+        imported_at: now,
+    })
+}
+
+/// Читает историю записей `MarkdownImport` для страницы.
+pub fn list_markdown_imports_for_page(
+    conn: &Connection,
+    page_id: PageId,
+) -> Result<Vec<crate::wiki::models::MarkdownImport>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT import_id, page_id, file_rel_path, observed_file_hash,
+                base_revision_number, candidate_revision_id, status, imported_at
+         FROM wiki_markdown_imports
+         WHERE page_id = ?1
+         ORDER BY imported_at ASC",
+    )?;
+    let rows = stmt.query_map([page_id.to_string()], |r| {
+        let iid_str: String = r.get(0)?;
+        let base_opt: Option<i64> = r.get(4)?;
+        let cand_opt: Option<String> = r.get(5)?;
+        let imp_str: String = r.get(7)?;
+        Ok(crate::wiki::models::MarkdownImport {
+            import_id: crate::wiki::models::MarkdownImportId::parse_str(&iid_str)
+                .unwrap_or_else(|_| crate::wiki::models::MarkdownImportId::new_v7()),
+            page_id,
+            file_rel_path: r.get(2)?,
+            observed_file_hash: r.get(3)?,
+            base_revision_number: base_opt.map(|n| n as u64),
+            candidate_revision_id: cand_opt.and_then(|s| RevisionId::parse_str(&s).ok()),
+            status: r.get(6)?,
+            imported_at: imp_str.parse().unwrap_or_else(|_| Timestamp::now()),
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Возвращает все зависимости `SummaryDependency` для заданной страницы-сводки (`summary_page_id`).
+pub fn list_summary_dependencies(
+    conn: &Connection,
+    summary_page_id: PageId,
+) -> Result<Vec<SummaryDependency>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT dependency_id, summary_page_id, summary_revision_number,
+                source_page_id, required_source_revision_number, is_stale, updated_at
+         FROM wiki_summary_dependencies
+         WHERE summary_page_id = ?1
+         ORDER BY source_page_id ASC",
+    )?;
+    let rows = stmt.query_map([summary_page_id.to_string()], |r| {
+        let dep_str: String = r.get(0)?;
+        let sum_rev: i64 = r.get(2)?;
+        let src_str: String = r.get(3)?;
+        let req_rev: i64 = r.get(4)?;
+        let stale_int: i32 = r.get(5)?;
+        let upd_str: String = r.get(6)?;
+        Ok(SummaryDependency {
+            dependency_id: SummaryDependencyId::parse_str(&dep_str)
+                .unwrap_or_else(|_| SummaryDependencyId::new_v7()),
+            summary_page_id,
+            summary_revision_number: sum_rev as u64,
+            source_page_id: PageId::parse_str(&src_str).unwrap_or_else(|_| PageId::new_v7()),
+            required_source_revision_number: req_rev as u64,
+            is_stale: stale_int != 0,
+            updated_at: upd_str.parse().unwrap_or_else(|_| Timestamp::now()),
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Возвращает список `page_id` всех страниц-сводок (`is_summary_page = 1`, `is_deleted = 0`),
+/// которые помечены как `is_stale_summary = 1` либо имеют хотя бы одну зависимость с `is_stale = 1`.
+pub fn list_stale_summary_page_ids(conn: &Connection) -> Result<Vec<PageId>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.page_id
+         FROM wiki_pages p
+         LEFT JOIN wiki_summary_dependencies d ON p.page_id = d.summary_page_id
+         WHERE p.is_summary_page = 1
+           AND p.is_deleted = 0
+           AND (p.is_stale_summary = 1 OR d.is_stale = 1)
+         ORDER BY p.updated_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let s = r?;
+        if let Ok(pid) = PageId::parse_str(&s) {
+            out.push(pid);
+        }
+    }
+    Ok(out)
+}
+
+/// Сбрасывает флаг `is_stale_summary = 0` у страницы-сводки и обновляет её зависимости `SummaryDependency`
+/// в одной транзакции после успешной пересборки сводки (п. 7).
+pub fn mark_summary_rebuilt_tx(
+    tx: &mut Transaction<'_>,
+    summary_page_id: PageId,
+    new_summary_revision_number: u64,
+    source_revisions: &[(PageId, u64)],
+) -> Result<(), StorageError> {
+    let now_str = Timestamp::now().to_string();
+    tx.execute(
+        "DELETE FROM wiki_summary_dependencies WHERE summary_page_id = ?1",
+        [summary_page_id.to_string()],
+    )?;
+
+    for &(src_page_id, src_rev_num) in source_revisions {
+        register_summary_dependency_tx(
+            tx,
+            summary_page_id,
+            new_summary_revision_number,
+            src_page_id,
+            src_rev_num,
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE wiki_pages
+         SET is_stale_summary = 0,
+             updated_at = ?2
+         WHERE page_id = ?1",
+        params![summary_page_id.to_string(), now_str],
+    )?;
+
+    Ok(())
 }

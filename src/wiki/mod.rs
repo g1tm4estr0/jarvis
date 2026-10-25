@@ -1,10 +1,13 @@
 // src/wiki/mod.rs
+pub mod llm_extract;
 pub mod markdown_export;
+pub mod markdown_import;
 pub mod models;
 pub mod pipeline;
 pub mod privacy;
 pub mod provenance;
 pub mod repository;
+pub mod summaries;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,12 +16,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::entity_lock::EntityLockManager;
 use crate::error::StorageError;
+use crate::llm::scheduler::LlmScheduler;
 use crate::storage::db::StorageDb;
 
 pub use crate::skills::types::VerificationState;
 pub use models::*;
 
-/// Конфигурация подсистемы Wiki (часть 2A: каноническое хранилище, экспорт, приватность).
+/// Конфигурация подсистемы Wiki (части 2A и 2B).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WikiConfig {
@@ -34,6 +38,34 @@ pub struct WikiConfig {
     pub max_source_bytes: usize,
     /// Срок хранения удалённых данных до полного вытеснения из локальных резервных копий (дней).
     pub backup_retention_days: u32,
+    /// Максимальный размер одного фрагмента для LLM-извлечения в символах (~1500 токенов).
+    #[serde(default = "default_max_fragment_chars")]
+    pub max_fragment_chars: usize,
+    /// Лимит выходных токенов для одного фонового LLM-шага Wiki (п. 8).
+    #[serde(default = "default_bg_llm_output_budget_tokens")]
+    pub bg_llm_output_budget_tokens: u32,
+    /// Фиксированный seed для воспроизводимости фоновых LLM-шагов Wiki.
+    #[serde(default = "default_bg_llm_seed")]
+    pub bg_llm_seed: u64,
+    /// Окно дебаунса для сигналов file watcher при импорте Markdown (мс).
+    #[serde(default = "default_watcher_debounce_ms")]
+    pub watcher_debounce_ms: u64,
+}
+
+fn default_max_fragment_chars() -> usize {
+    4500
+}
+
+fn default_bg_llm_output_budget_tokens() -> u32 {
+    768
+}
+
+fn default_bg_llm_seed() -> u64 {
+    42
+}
+
+fn default_watcher_debounce_ms() -> u64 {
+    150
 }
 
 impl Default for WikiConfig {
@@ -45,11 +77,15 @@ impl Default for WikiConfig {
             atomic_replace_initial_backoff_ms: 25,
             max_source_bytes: 2 * 1024 * 1024, // 2 MiB
             backup_retention_days: 14,
+            max_fragment_chars: default_max_fragment_chars(),
+            bg_llm_output_budget_tokens: default_bg_llm_output_budget_tokens(),
+            bg_llm_seed: default_bg_llm_seed(),
+            watcher_debounce_ms: default_watcher_debounce_ms(),
         }
     }
 }
 
-/// Основной сервис детерминированной компиляции, хранения и экспорта Wiki (Этап 2A).
+/// Основной сервис компиляции, хранения, синхронизации Markdown и сводок Wiki (Этапы 2A + 2B).
 #[derive(Clone)]
 pub struct WikiEngine {
     storage: StorageDb,
@@ -82,13 +118,23 @@ impl WikiEngine {
         &self.entity_locks
     }
 
-    /// Выполняет детерминированный конвейер (стадии 1–3, 8–9) с поддержкой возобновления по чекпоинту.
+    /// Выполняет детерминированный конвейер (стадии 1–3, 7–9) с поддержкой возобновления по чекпоинту.
     pub async fn run_deterministic_ingest(
         &self,
         input: DeterministicIngestInput,
         cancel_token: CancellationToken,
     ) -> Result<PipelineOutcome, StorageError> {
         pipeline::run_deterministic_pipeline(self, input, cancel_token).await
+    }
+
+    /// Выполняет полный 9-стадийный возобновляемый конвейер с фоновым LLM-извлечением через `LlmScheduler` (часть 2B).
+    pub async fn run_llm_ingest(
+        &self,
+        scheduler: &LlmScheduler,
+        input: LlmIngestInput,
+        cancel_token: CancellationToken,
+    ) -> Result<(PipelineOutcome, LlmStepMetrics), StorageError> {
+        pipeline::run_llm_ingest_pipeline(self, scheduler, input, cancel_token).await
     }
 
     /// Обрабатывает готовые записи экспорта Markdown из `outbox` (топик `wiki.markdown_export`).
@@ -98,5 +144,30 @@ impl WikiEngine {
         cancel_token: CancellationToken,
     ) -> Result<usize, StorageError> {
         pipeline::flush_markdown_outbox(self, limit, cancel_token).await
+    }
+
+    /// Выполняет периодическое сканирование и импорт ручных правок Markdown из `data/wiki/`.
+    pub async fn scan_and_import_markdown_dir(
+        &self,
+        cancel_token: CancellationToken,
+    ) -> Result<MarkdownScanReport, StorageError> {
+        markdown_import::scan_and_import_wiki_dir(self, cancel_token).await
+    }
+
+    /// Читает материализованную сводку с явной проверкой и маркировкой `stale` (п. 7).
+    pub async fn read_summary_page(
+        &self,
+        summary_page_id: PageId,
+    ) -> Result<SummaryReadView, StorageError> {
+        summaries::read_summary_page(self, summary_page_id).await
+    }
+
+    /// Пересобирает устаревшие сводки в фоне через `LlmScheduler` или детерминированный синтез (п. 7 и 8).
+    pub async fn rebuild_stale_summaries(
+        &self,
+        scheduler: Option<&LlmScheduler>,
+        cancel_token: CancellationToken,
+    ) -> Result<SummaryRebuildReport, StorageError> {
+        summaries::rebuild_stale_summaries(self, scheduler, cancel_token).await
     }
 }

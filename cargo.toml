@@ -9,7 +9,7 @@ name = "jarvis"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Local Russian voice and text assistant (Stage 1A)"
+description = "Local Russian voice and text assistant (Stage 2B)"
 publish = false
 
 [features]
@@ -27,13 +27,18 @@ bytes = "1.9.0"
 clap = { version = "4.5.27", features = ["derive", "env"] }
 futures = "0.3.31"
 jiff = "0.2.1"
+jsonschema = { version = "0.26.2", default-features = false }
 log = "0.4.34"
+notify = "8.0.0"
 nvml-wrapper = "0.10.0"
+rand = "0.9.5"
 reqwest = { version = "0.12.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
+schemars = "0.8.21"
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
 sha2 = "0.10.8"
+similar = "2.7.0"
 sysinfo = "0.33.1"
 thiserror = "2.0.11"
 tokio = { version = "1.43.0", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "signal"] }
@@ -48,3 +53,5 @@ uuid = { version = "1.12.1", features = ["v7", "serde"] }
 proptest = "1.6.0"
 tempfile = "3.15.0"
 wiremock = "0.6.2"
+
+

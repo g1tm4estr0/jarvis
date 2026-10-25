@@ -222,6 +222,7 @@ impl Orchestrator {
                     enable_thinking,
                     json_schema: None,
                     tools: tools_spec.clone(),
+                    seed: Some(rand::random::<u64>()),
                 },
             };
 

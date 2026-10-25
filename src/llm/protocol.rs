@@ -58,6 +58,8 @@ pub struct GenerationOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
     pub enable_thinking: Option<bool>,
     pub json_schema: Option<Value>,
     pub tools: Option<Vec<Value>>,
@@ -79,6 +81,7 @@ impl LlmRequest {
                 max_tokens: Some(1024),
                 temperature: Some(0.6),
                 top_p: Some(0.95),
+                seed: None,
                 enable_thinking,
                 json_schema: None,
                 tools: None,

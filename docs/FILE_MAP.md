@@ -1,95 +1,51 @@
-<!-- В шапке docs/FILE_MAP.md обновить строку: -->
-# FILE_MAP (обновлено: этап 2A / done-2a)
+# FILE_MAP (обновлено: этап 2B / done-2b)
 
-<!-- После описания migrations/0001_initial.sql добавить: -->
-## migrations/0002_wiki_core.sql — каноническая схема Wiki в SQLite (13 сущностей: `wiki_sources`, `wiki_source_snapshots`, `wiki_source_fragments`, `wiki_pages`, `wiki_page_aliases`, `wiki_page_revisions`, `wiki_claims`, `wiki_claim_evidence`, `wiki_relations`, `wiki_compilation_jobs`, `wiki_compilation_checkpoints`, `wiki_summary_dependencies`, `wiki_markdown_imports`, `wiki_sync_conflicts`). Статус: done
+## Корень
+- `Cargo.toml` — workspace, пакет `jarvis`; features: `telegram`, `web-ui`, `voice`, `oww`, `semantic`, `tts-sidecar`; exclude: `tools/dep_probe`, `overlay/src-tauri`. Статус: done.
+- `rust-toolchain.toml` — `stable`, `x86_64-pc-windows-msvc`. Статус: done.
+- `.gitignore`, `README.md`, `config/default.toml` — done.
+- `migrations/0001_initial.sql` — начальная схема SQLite (`schema_metadata`, `sessions`, `requests`, `operations`, `operation_events`, `approvals`, `durable_jobs`, `outbox`). Статус: done.
+- `migrations/0002_wiki_core.sql` — каноническая схема Wiki (`wiki_sources`, `wiki_source_snapshots`, `wiki_source_fragments`, `wiki_pages`, `wiki_page_aliases`, `wiki_page_revisions`, `wiki_claims`, `wiki_claim_evidence`, `wiki_relations`, `wiki_compilation_jobs`, `wiki_compilation_checkpoints`, `wiki_summary_dependencies`, `wiki_markdown_imports`, `wiki_sync_conflicts`). Статус: done.
 
-<!-- В секции src/lib.rs добавить: -->
-- `pub mod wiki;`
+## src
+- `src/lib.rs` — модули `adapters`, `config`, `core`, `error`, `llm`, `security`, `skills`, `storage`, `telemetry`, `wiki`. Статус: done.
+- `src/main.rs` — точка входа бинарника и Tokio runtime. Статус: done.
+- `src/error.rs` — `ConfigError`, `LlmError`, `CoreError`, `StorageError`, `AppError`. Статус: done.
+- `src/config.rs` — `AppConfig { llm, limits, cpu_pool, storage, telemetry, paths, wiki: WikiConfig (#[serde(default)]) }`, `SecretsConfig`, `LoadedConfig`; `load`, `validate`, `to_effective_non_secret_toml`; `SecretsConfig::validate`. Статус: done.
 
-<!-- В секции src/config.rs в структуру AppConfig добавить поле: -->
-- `pub wiki: WikiConfig` (`#[serde(default)]`)
+## Core
+- `src/core/mod.rs` — `CoreHandle`: `new`, `register_skill`, `entity_locks`, `cpu_pool`, `storage`, `owned_children`, `submit`, `submit_with_options`, `cancel`, `decide_approval`, `subscribe`, `shutdown`; каналы `broadcast<UiEvent>` и `mpsc` control. Статус: done.
+- `src/core/request.rs` — IDs, `Channel`, `Priority`, `InboundMessage`, `CancelTarget`, `RequestState`, `OperationOutcome`, `ToolLoopBudget`, `RequestOutcome`, `RequestHandle`, `RequestContext`. Статус: done.
+- `src/core/events.rs` — `UiEvent`, `VoiceState`, `WakeSource`, `SystemLevel`; реэкспорт `ResponseSegment`, `SpeechPolicy`, `VerificationState`. Статус: done.
+- `src/core/priority_queue.rs` — пятиклассовая очередь с aging/fairness, coalescing и отменой. Статус: done.
+- `src/core/cpu_pool.rs` — пул `Short` / `Heavy`. Статус: done.
+- `src/core/resources.rs` — контроль RAM/RSS. Статус: done.
+- `src/core/entity_lock.rs` — `EntityKey`, `EntityLockGuard`, `MultiEntityLockGuard`, `EntityLockManager`. Статус: done.
+- `src/core/orchestrator.rs` — `Orchestrator`, жизненный цикл запроса и tool loop. Статус: done.
+- `src/core/shutdown.rs` — `ShutdownReport`, `OwnedChildRegistry`, `mark_incomplete_records_on_shutdown`. Статус: done.
 
-<!-- Добавить секции модулей Wiki перед разделом "Планируемые файлы": -->
-## src/wiki/mod.rs — фасад подсистемы Wiki, `WikiConfig` и `WikiEngine`. Статус: done
-- `pub mod markdown_export; pub mod models; pub mod pipeline; pub mod privacy; pub mod provenance; pub mod repository;`
-- `pub use crate::skills::types::VerificationState; pub use models::*;`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WikiConfig { pub wiki_dir: PathBuf, pub frontmatter_schema_version: u32, pub atomic_replace_max_retries: u32, pub atomic_replace_initial_backoff_ms: u64, pub max_source_bytes: usize, pub backup_retention_days: u32 }`
-- `#[derive(Clone)] pub struct WikiEngine`
-- `impl WikiEngine { pub fn new(storage: StorageDb, entity_locks: EntityLockManager, config: WikiConfig) -> Self; pub fn config(&self) -> &WikiConfig; pub fn wiki_dir(&self) -> &Path; pub fn storage(&self) -> &StorageDb; pub fn entity_locks(&self) -> &EntityLockManager; pub async fn run_deterministic_ingest(&self, input: DeterministicIngestInput, cancel_token: CancellationToken) -> Result<PipelineOutcome, StorageError>; pub async fn flush_pending_markdown_exports(&self, limit: usize, cancel_token: CancellationToken) -> Result<usize, StorageError>; }`
+## Security / skills
+- `src/security/*` — `TrustSource`, `IdentityContext`, `ApprovalVote`, `ApprovalDecision`, `Capability`, `ApprovalRequired`, `Denied`, `PolicyDecision`, `PolicyError`, `SecurityPolicy`. Статус: done.
+- `src/skills/*` — `VerificationState`, `SpeechPolicy`, `ResponseSegment`, `SkillRiskClass`, `SkillDescriptor`, `SkillContext`, `SkillExecutionOutput`, trait `Skill`, `EchoReadOnlyTestSkill`, `GateMode`, `PassThroughGate`. Статус: partial (5A/5B).
 
-## src/wiki/models.rs — канонические модели 13 сущностей Wiki, оси верификации/актуальности, закрытый `RelationType` и стадии конвейера. Статус: done
-- Newtype IDs над `Uuid` (v7): `SourceId`, `SnapshotId`, `FragmentId`, `PageId`, `RevisionId`, `ClaimId`, `EvidenceId`, `RelationId`, `CompilationJobId`, `CheckpointId`, `SummaryDependencyId`, `MarkdownImportId`, `SyncConflictId`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum SourceKind { User, LocalDocument, Web, MarkdownImport }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum PrivacyClassification { Standard, PersonalExplicitConsent, RestrictedLocalOnly }`
-- `pub struct Source`, `pub struct SourceSnapshot`, `pub struct FragmentLocator`, `pub struct SourceFragment`, `pub struct Page`, `pub struct PageRevision`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum FreshnessStatus { Current, Stale, Superseded, Unknown }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum VerificationBasis { None, OwnerPreferenceOrDecision { rationale: String }, VerifiedFragment { fragment_id: FragmentId, rationale: String }, DisputedEvidence { summary: String } }`
-- `pub struct Claim`, `pub enum EvidenceRole { Supports, Contradicts, Mentions }`, `pub enum EvidenceLinkMethod { DeterministicInput, ExactQuoteMatch, ManualCurated }`, `pub struct ClaimEvidence`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum RelationType { RelatedTo, DependsOn, SupportedBy, Contradicts, Supersedes, DecidedInProject, DescribesProcedure }`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum RelationEndpointKind { Page, Claim }`
-- `pub struct Relation`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)] pub enum PipelineStage { Stage1ReceiveSource = 1, Stage2SnapshotHashDedup = 2, Stage3FindAffectedPages = 3, Stage4ExtractCandidateClaims = 4, Stage5AnalyzeContradictionsAndFreshness = 5, Stage6PrepareStagedPatch = 6, Stage7VerifyLinksProvenanceSchema = 7, Stage8CommitAcceptedRevision = 8, Stage9IndexesAndOutboxPublish = 9 }`
-- `pub enum CompilationJobStatus { Running, Completed, Failed, Cancelled, ConflictBlocked }`
-- `pub struct CompilationJob`, `pub struct CompilationCheckpoint`, `pub struct SummaryDependency`, `pub struct MarkdownImport`, `pub struct SyncConflict`
-- `pub struct DeterministicClaimSpec`, `pub struct DeterministicIngestInput`, `pub struct PipelineOutcome`
+## Прочее
+- `src/telemetry/*`, `src/llm/*`, `src/storage/*`, `src/adapters/*` — done; `ask` работает через `CoreHandle`.
+- `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs` — done.
 
-## src/wiki/provenance.rs — хеширование SHA-256, поиск точных фрагментов, проверка оснований `VerificationState::Supported` (N12) и нормализация связей. Статус: done
-- `pub fn normalize_line_endings(input: &str) -> String`
-- `pub fn compute_content_sha256(text: &str) -> String`
-- `pub fn validate_origin_uri(kind: SourceKind, origin_uri: &str) -> Result<String, StorageError>`
-- `pub fn locate_exact_fragment(snapshot_id: SnapshotId, snapshot_normalized_text: &str, quote: &str, section_anchor: Option<String>) -> Result<SourceFragment, StorageError>`
-- `pub fn resolve_claim_verification(source_kind: SourceKind, spec: &DeterministicClaimSpec, verified_fragment_id: FragmentId) -> Result<(VerificationState, VerificationBasis), StorageError>`
-- `pub fn validate_and_normalize_relation(relation_type: RelationType, source_kind: RelationEndpointKind, source_id: Uuid, target_kind: RelationEndpointKind, target_id: Uuid) -> Result<(RelationType, RelationEndpointKind, Uuid, RelationEndpointKind, Uuid), StorageError>`
+## Wiki 2B
+- `src/wiki/mod.rs` — фасад Wiki; модули `llm_extract`, `markdown_export`, `markdown_import`, `models`, `pipeline`, `privacy`, `provenance`, `repository`, `summaries`; реэкспорт `VerificationState` и моделей. `WikiConfig` с полями `wiki_dir`, `frontmatter_schema_version`, `atomic_replace_max_retries`, `atomic_replace_initial_backoff_ms`, `max_source_bytes`, `backup_retention_days`, `max_fragment_chars`, `bg_llm_output_budget_tokens`, `bg_llm_seed`, `watcher_debounce_ms`. `WikiEngine`: `new`, `config`, `wiki_dir`, `storage`, `entity_locks`, `run_deterministic_ingest`, `run_llm_ingest`, `flush_pending_markdown_exports`, `scan_and_import_markdown_dir`, `read_summary_page`, `rebuild_stale_summaries`. Статус: done.
+- `src/wiki/models.rs` — newtype IDs 13 сущностей; `SourceKind`, `PrivacyClassification`, `Source`, `SourceSnapshot`, `FragmentLocator`, `SourceFragment`, `Page`, `PageRevision`, `FreshnessStatus`, `VerificationBasis`, `Claim`, `EvidenceRole`, `EvidenceLinkMethod`, `ClaimEvidence`, `RelationType`, `RelationEndpointKind`, `Relation`, `PipelineStage`, `CompilationJobStatus`, `CompilationJob`, `CompilationCheckpoint`, `SummaryDependency`, `MarkdownImport`, `SyncConflict`, `DeterministicClaimSpec`, `DeterministicIngestInput`, `PipelineOutcome`; 2B-типы: `LlmStepMetrics`, `LlmIngestInput`, `PairRelationVerdict`, `VerifiedPairComparison`, `StagedPagePatch`, `MarkdownFileImportStatus`, `MarkdownScanReport`, `SummarySpec`, `SummaryReadView`, `SummaryRebuildReport`. Статус: done.
+- `src/wiki/provenance.rs` — `normalize_line_endings`, `compute_content_sha256`, `validate_origin_uri`, `locate_exact_fragment`, `resolve_claim_verification`, `validate_and_normalize_relation`. Статус: done.
+- `src/wiki/privacy.rs` — `PrivacyPurgeReport`, `detect_secret_or_credential`, `detect_prompt_injection_signals`, `validate_ingest_privacy`, `can_include_in_external_search_query`, `purge_page_and_propagate_tx`, `redact_source_snapshots_tx`. Статус: done.
+- `src/wiki/repository.rs` — 2A: `upsert_source_tx`, `insert_or_get_snapshot_tx`, `insert_or_get_fragment_tx`, `find_affected_pages_simplified`, `get_page`, `get_page_revision`, `get_or_create_compilation_job_tx`, `get_checkpoint`, `save_checkpoint_tx`, `update_job_status_tx`, `insert_claim_and_evidence_tx`, `list_claims_for_page`, `insert_relation_tx`, `list_all_relations`, `register_summary_dependency_tx`, `invalidate_dependent_summaries_tx`, `insert_sync_conflict_tx`, `list_unresolved_conflicts`, `get_fragment`; 2B: `list_active_pages`, `get_page_by_slug`, `update_page_markdown_path_tx`, `insert_candidate_page_revision_tx`, `insert_markdown_import_tx`, `list_markdown_imports_for_page`, `list_summary_dependencies`, `list_stale_summary_page_ids`, `mark_summary_rebuilt_tx`. Статус: done.
+- `src/wiki/llm_extract.rs` — плоские JSON-схемы, фоновые вызовы через `LlmScheduler` (`Priority::Background`), `jsonschema` с 1 ремонтом, проверка точных цитат; `FlatCandidateClaimItem`, `LlmClaimConfidence`, `FlatClaimExtractionResponse`, `FlatPairComparisonResponse`, `FlatStagedPatchResponse`; `stage4_claim_extraction_json_schema`, `stage5_pair_comparison_json_schema`, `stage6_staged_patch_json_schema`, `split_into_bounded_fragments`, `run_structured_bg_step_with_single_repair`, `extract_candidate_claims_stage4`, `analyze_contradictions_stage5`, `prepare_staged_patch_stage6`. Статус: done.
+- `src/wiki/markdown_export.rs` — YAML-frontmatter, санитизация Windows-имён, атомарный экспорт; `OUTBOX_TOPIC_MARKDOWN_EXPORT`, `MarkdownFrontmatter`, `MarkdownOutboxPayload`, `MarkdownExportResult`, `render_markdown_with_frontmatter`, `parse_markdown_frontmatter`, `sanitize_windows_markdown_filename`, `ntfs_paths_equal`, `export_markdown_file_atomic`. Статус: done.
+- `src/wiki/markdown_import.rs` — watcher `notify`, сканер `data/wiki/`, импорт ручных правок, переименование без смены `page_id`, `SyncConflict` с unified diff; `MarkdownWatcherHandle`, `compute_markdown_unified_diff`, `import_single_markdown_file`, `scan_and_import_wiki_dir`. Статус: done.
+- `src/wiki/summaries.rs` — `create_or_update_summary_page`, `read_summary_page`, `rebuild_stale_summaries`. Статус: done.
+- `src/wiki/pipeline.rs` — `run_deterministic_pipeline`, `run_llm_ingest_pipeline`, `flush_markdown_outbox`. Статус: done.
+- `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs` — done.
 
-## src/wiki/privacy.rs — фильтрация секретов/токенов, обнаружение prompt injection в источниках (N2), контроль согласия и каскадное удаление приватных данных. Статус: done
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct PrivacyPurgeReport { pub purged_source_id: Option<SourceId>, pub purged_page_id: Option<PageId>, pub redacted_snapshots: usize, pub deleted_fragments: usize, pub deleted_claims: usize, pub invalidated_summaries: Vec<PageId>, pub removed_markdown_files: Vec<String>, pub backup_retention_until_rfc3339: String }`
-- `pub fn detect_secret_or_credential(text: &str) -> Option<&'static str>`
-- `pub fn detect_prompt_injection_signals(text: &str) -> bool`
-- `pub fn validate_ingest_privacy(source_kind: SourceKind, origin_uri: &str, raw_content: &str, markdown_body: &str, privacy: PrivacyClassification, explicit_user_consent: bool, max_source_bytes: usize) -> Result<(), StorageError>`
-- `pub fn can_include_in_external_search_query(privacy: PrivacyClassification) -> bool`
-- `pub fn purge_page_and_propagate_tx(tx: &mut Transaction<'_>, page_id: PageId, wiki_dir: &Path, backup_retention_days: u32) -> Result<PrivacyPurgeReport, StorageError>`
-- `pub fn redact_source_snapshots_tx(tx: &mut Transaction<'_>, source_id: SourceId, backup_retention_days: u32) -> Result<PrivacyPurgeReport, StorageError>`
-
-## src/wiki/repository.rs — SQLite-запросы для снимков, фрагментов, страниц, ревизий, утверждений, связей, чекпоинтов, зависимостей сводок и конфликтов. Статус: done
-- `pub fn upsert_source_tx(...) -> Result<SourceId, StorageError>`
-- `pub fn insert_or_get_snapshot_tx(...) -> Result<(SourceSnapshot, bool), StorageError>`
-- `pub fn insert_or_get_fragment_tx(...) -> Result<SourceFragment, StorageError>`
-- `pub fn find_affected_pages_simplified(...) -> Result<Vec<PageId>, StorageError>`
-- `pub fn get_page(conn: &Connection, page_id: PageId) -> Result<Option<Page>, StorageError>`
-- `pub fn get_page_revision(conn: &Connection, revision_id: RevisionId) -> Result<Option<PageRevision>, StorageError>`
-- `pub fn get_or_create_compilation_job_tx(...) -> Result<CompilationJob, StorageError>`
-- `pub fn get_checkpoint(...) -> Result<Option<CompilationCheckpoint>, StorageError>`
-- `pub fn save_checkpoint_tx(...) -> Result<CompilationCheckpoint, StorageError>`
-- `pub fn update_job_status_tx(...) -> Result<(), StorageError>`
-- `pub fn insert_claim_and_evidence_tx(...) -> Result<(), StorageError>`
-- `pub fn list_claims_for_page(conn: &Connection, page_id: PageId) -> Result<Vec<Claim>, StorageError>`
-- `pub fn insert_relation_tx(...) -> Result<Relation, StorageError>`
-- `pub fn list_all_relations(conn: &Connection) -> Result<Vec<Relation>, StorageError>`
-- `pub fn register_summary_dependency_tx(...) -> Result<SummaryDependency, StorageError>`
-- `pub fn invalidate_dependent_summaries_tx(tx: &mut Transaction<'_>, source_page_id: PageId, new_source_revision_number: u64) -> Result<Vec<PageId>, StorageError>`
-- `pub fn insert_sync_conflict_tx(...) -> Result<SyncConflict, StorageError>`
-- `pub fn list_unresolved_conflicts(conn: &Connection, page_id: PageId) -> Result<Vec<SyncConflict>, StorageError>`
-- `pub fn get_fragment(conn: &Connection, fragment_id: FragmentId) -> Result<Option<SourceFragment>, StorageError>`
-
-## src/wiki/markdown_export.rs — YAML-frontmatter (ADR-0002), санитизация имён Windows и атомарный экспорт в `data/wiki/` с защитой ручных правок. Статус: done
-- `pub const OUTBOX_TOPIC_MARKDOWN_EXPORT: &str`
-- `pub struct MarkdownFrontmatter`, `pub struct MarkdownOutboxPayload`, `pub enum MarkdownExportResult`
-- `pub fn render_markdown_with_frontmatter(fm: &MarkdownFrontmatter, markdown_body: &str) -> String`
-- `pub fn parse_markdown_frontmatter(raw_file_content: &str) -> Result<(MarkdownFrontmatter, String), StorageError>`
-- `pub fn sanitize_windows_markdown_filename(slug_or_title: &str) -> Result<String, StorageError>`
-- `pub fn ntfs_paths_equal(a: &str, b: &str) -> bool`
-- `pub fn export_markdown_file_atomic(wiki_dir: &Path, payload: &MarkdownOutboxPayload, max_retries: u32, initial_backoff_ms: u64) -> Result<MarkdownExportResult, StorageError>`
-
-## src/wiki/pipeline.rs — детерминированный возобновляемый конвейер компиляции Wiki (стадии 1–3, 7–9) и публикация из `outbox`. Статус: done
-- `pub async fn run_deterministic_pipeline(engine: &WikiEngine, input: DeterministicIngestInput, cancel_token: CancellationToken) -> Result<PipelineOutcome, StorageError>`
-- `pub async fn flush_markdown_outbox(engine: &WikiEngine, limit: usize, cancel_token: CancellationToken) -> Result<usize, StorageError>`
-
-## tests/stage2a_wiki_core_tests.rs — интеграционные тесты части 2A. Статус: done
-
----
-
-## Планируемые файлы следующих частей (`planned`)
-- Этапа 3: `src/wiki/stemmer.rs`, `src/wiki/retriever.rs`, `src/llm/token_budget.rs`, `src/llm/prompt_builder.rs`, миграция FTS5 `migrations/0003_wiki_fts5.sql`.
-- Следующих этапов: `src/storage/backup.rs`, `src/wiki/*` (2B: стадии 4–7 с LLM, импорт Markdown, пересборка сводок), `src/web/*`, `src/skills/*` (5A/5B), `src/jobs/*`, `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `src/voice/*`.
-- `planned (вне v1, кода нет)`: почта, соцсети, другие мессенджеры.
+## Планируемые файлы
+- Этап 3: `src/wiki/stemmer.rs`, `src/wiki/retriever.rs`, `src/llm/token_budget.rs`, `src/llm/prompt_builder.rs`, `migrations/0003_wiki_fts5.sql`.
+- Далее: `src/storage/backup.rs`, `src/web/*` (4A/4B), `src/skills/*` (5A/5B), `src/jobs/*`, `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `src/voice/*`.
+- Вне v1: почта, соцсети, другие мессенджеры.
