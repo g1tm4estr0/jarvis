@@ -1,20 +1,20 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 4A (Контракт web.lookup, SearxngProvider, приватность и EvidencePacket по сниппетам)
-Сделано в Этапе 4A:
-- `src/web/types.rs` и `src/config.rs`: контракт `LookupRequest` (раздельные `LookupDepth` и `AnswerForm`), `WebConfig` с защитой от конфликта с портом `8080` (`llama-server`), `EvidencePacket` в сниппет-режиме (`search_result_url` и `snippet_hash` заполнены; `final_url = None`, `content_hash = None`, `fetched_at = None`, `fetch_status = NotFetched`).
-- `src/web/privacy.rs`: `OutboundPrivacyGuard` блокирует отправку секретов, API-токенов, локальных путей (`C:\Users\...`, `/home/...`), URL с учётными данными и неразрешённых персональных маркеров из Wiki; ведёт маскированный аудит `OutboundSearchAuditRecord`.
-- `src/web/profiles.rs`: детерминированное планирование `Fast` / `Standard` / `Research`, 2-й раунд запросов по незакрытым аспектам в `Research`, оценка покрытия `CoverageStatus::Partial` для сниппетов без маскировки под полное исследование.
-- `src/web/provider.rs` и `src/web/mod.rs`: трейт `SearchProvider`, `SearxngProvider` (доверенный локальный клиент `no_proxy()`, обработка `ConnectionRefused`, `403`, `429` + `Retry-After`, `5xx`, `unresponsive_engines`), экспериментальный `DuckDuckGoHtmlProvider` (выключен по умолчанию, `≤ 1 req/s`), `WebLookupEngine` и конвертация в `EvidenceBlock` для `PromptBuilder`.
-- `tests/stage4a_web_lookup_snippet_tests.rs`: 5 интеграционных тестов на `wiremock` (все зелёные).
+# HANDOFF после Этапа 4B (PublicWebFetcher, SSRF, 4-уровневый кэш и HTML-экстрактор)
+Сделано в Этапе 4B:
+- `src/web/ssrf.rs`: `SsrfPolicy`, `SsrfGuard` (на базе `hickory-resolver`) и `SsrfSafeReqwestResolver` — блокировка приватных/loopback/link-local/ULA/IPv4-mapped IPv6 адресов, учётных данных в URL, сервисных портов (`8080`, `8888`), DNS rebinding и редиректов во внутреннюю сеть.
+- `src/web/fetcher.rs`: `PublicWebFetcher` (`no_proxy()`, строгий TLS, ручной контроль каждого hop редиректа, общий и per-domain семафоры + `TokenBucketLimiter`, потоковый лимит тела, фильтр `Content-Type`, условные заголовки `ETag`/`Last-Modified`).
+- `src/web/cache.rs`: 4 отдельных кэша (`Search result`, `HTTP document`, `Extracted text`, `Selected evidence`) с версиями парсера и запретом выдачи `Stale` кэша как свежего подтверждения для актуальных запросов.
+- `src/web/extractor.rs` и `src/web/mod.rs`: детерминированный `HtmlExtractor` (`scraper`, очистка boilerplate, локатор `DocumentSection`, маркировка prompt injection), интеграция в `WebLookupEngine`, проверка ID цитат (`verify_citation_id`) и экспорт `WebSourceSnapshotCandidate` для Wiki.
+- `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`: 6 интеграционных тестов всех сценариев п. 10 (все зелёные).
 Не сделано (предмет следующих частей):
-- Загрузка страниц `public_fetcher`, SSRF-резолвер, кэш документов и HTML-экстрактор (`scraper`) — предмет Части 4B (выполняется после 2B по §11 Ядра).
-- Регистрация `web.lookup` как навыка в реестре `skills` и его вызов из tool loop — предмет Этапа 5A.
-Ветка/тег: `stage-4a` → `main` / `done-4a`.
+- Оформление `web.lookup` и локальных инструментов как навыков `Skill` в реестре `skills` с JSON Schema валидацией — предмет Этапа 5A.
+- Полный `ResponseGate` / `ClaimVerifier` и подсистема пользовательских подтверждений `ApprovalManager` — предмет Этапа 5B.
+Ветка/тег: `stage-4b` → `main` / `done-4b`.
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
 Ловушки:
-- До завершения 4B никогда не заполнять `final_url`, `content_hash` и `fetched_at` в `WebSource` суррогатными данными из сниппета; их отсутствие (`None` и `SourceFetchStatus::NotFetched`) — проверяемый инвариант для UI (6.5A) и верификатора (5B).
-- Не смешивать локальный HTTP-клиент `SearxngProvider` с будущим `public_fetcher` (URL из выдачи SearXNG в 4B должны проходить полную SSRF-проверку).
-Первый шаг следующей части (Этап 5A по порядку §11 Ядра):
+- `PublicWebFetcher` никогда не должен использоваться для обращения к локальным `llama-server` (`:8080`) или `SearXNG` (`:8888`) — для них существуют отдельные доверенные клиенты.
+- Полнотекстовые выдержки из `HtmlExtractor` остаются `VerificationState::Unverified` (с меткой `untrusted_external_web_content`) до прохождения верификатора Этапа 5B.
+Первый шаг следующей части (Этап 5A по §11 Ядра):
 - Прочитать `Ядро.md`, задание Этапа 5 (`5.md`), `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план Части 5A без кода.
