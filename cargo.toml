@@ -26,6 +26,8 @@ anyhow = "1.0.95"
 bytes = "1.9.0"
 clap = { version = "4.5.27", features = ["derive", "env"] }
 futures = "0.3.31"
+hickory-resolver = "0.24.2"
+ipnet = "2.11.0"
 jiff = "0.2.1"
 jsonschema = { version = "0.26.2", default-features = false }
 log = "0.4.34"
@@ -36,6 +38,7 @@ reqwest = { version = "0.12.12", default-features = false, features = ["rustls-t
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 rust-stemmers = "1.2.0"
 schemars = "0.8.21"
+scraper = "0.22.0"
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
 sha2 = "0.10.8"

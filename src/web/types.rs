@@ -113,7 +113,7 @@ pub struct LookupBudget {
     pub max_queries: usize,
     pub max_parallel_queries: usize,
     pub max_sources: usize,
-    /// В Части 4A допускает 0 (сниппет-режим до реализации public_fetcher в 4B).
+    /// В Части 4A допускает 0 (сниппет-режим); в 4B задаёт лимит загружаемых страниц.
     pub max_pages_to_fetch: usize,
     pub max_evidence_tokens: u32,
 }
@@ -238,16 +238,16 @@ pub struct WebSource {
     pub id: WebSourceId,
     /// Адрес результата из поисковой выдачи (доступен сразу в 4A).
     pub search_result_url: String,
-    /// Конечный адрес после редиректов и загрузки страницы (в 4A строго `None`).
+    /// Конечный адрес после редиректов и загрузки страницы (до загрузки строго `None`).
     pub final_url: Option<String>,
     pub title: String,
-    /// Время загрузки полного документа (в 4A строго `None`).
+    /// Время загрузки полного документа (до загрузки строго `None`).
     #[serde(with = "opt_ts_serde")]
     pub fetched_at: Option<Timestamp>,
     pub published_at: Option<String>,
     /// SHA-256 нормализованного сниппета поисковой выдачи (доступен сразу в 4A).
     pub snippet_hash: String,
-    /// SHA-256 загруженного тела документа (в 4A строго `None`).
+    /// SHA-256 загруженного тела документа (до загрузки строго `None`).
     pub content_hash: Option<String>,
     pub source_kind: SourceKind,
     pub fetch_status: SourceFetchStatus,
@@ -419,14 +419,83 @@ impl Default for DuckDuckGoHtmlConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct FetcherConfig {
+    pub enabled: bool,
+    pub user_agent: String,
+    pub connect_timeout_ms: u64,
+    pub page_timeout_ms: u64,
+    pub max_total_concurrent_fetches: usize,
+    pub max_per_domain_concurrent_fetches: usize,
+    pub min_domain_interval_ms: u64,
+    pub max_redirects: usize,
+    pub max_compressed_bytes: usize,
+    pub max_decompressed_bytes: usize,
+    pub max_html_parse_bytes: usize,
+    pub allowed_ports: Vec<u16>,
+    pub allow_http: bool,
+}
+
+impl Default for FetcherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            user_agent: "JarvisLocalAssistant/0.1 (+local-research)".to_string(),
+            connect_timeout_ms: 2_000,
+            page_timeout_ms: 3_500,
+            max_total_concurrent_fetches: 4,
+            max_per_domain_concurrent_fetches: 2,
+            min_domain_interval_ms: 200,
+            max_redirects: 3,
+            max_compressed_bytes: 1_048_576,   // 1 MiB
+            max_decompressed_bytes: 2_097_152, // 2 MiB
+            max_html_parse_bytes: 1_048_576,   // 1 MiB
+            allowed_ports: vec![80, 443],
+            allow_http: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebCacheConfig {
+    pub enabled: bool,
+    pub max_search_entries: usize,
+    pub max_http_documents: usize,
+    pub max_extracted_documents: usize,
+    pub max_evidence_entries: usize,
+    pub default_search_ttl_secs: u64,
+    pub default_document_ttl_secs: u64,
+}
+
+impl Default for WebCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_search_entries: 128,
+            max_http_documents: 128,
+            max_extracted_documents: 128,
+            max_evidence_entries: 256,
+            default_search_ttl_secs: 300,
+            default_document_ttl_secs: 900,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WebConfig {
     pub searxng: SearxngConfig,
     pub duckduckgo_html: DuckDuckGoHtmlConfig,
+    pub fetcher: FetcherConfig,
+    pub cache: WebCacheConfig,
     pub default_deadline_ms: u64,
     pub max_parallel_queries: usize,
     pub fast_max_sources: usize,
     pub standard_max_sources: usize,
     pub research_max_sources: usize,
+    pub fast_max_pages_to_fetch: usize,
+    pub standard_max_pages_to_fetch: usize,
+    pub research_max_pages_to_fetch: usize,
     pub default_max_evidence_tokens: u32,
 }
 
@@ -435,11 +504,16 @@ impl Default for WebConfig {
         Self {
             searxng: SearxngConfig::default(),
             duckduckgo_html: DuckDuckGoHtmlConfig::default(),
+            fetcher: FetcherConfig::default(),
+            cache: WebCacheConfig::default(),
             default_deadline_ms: 8_000,
             max_parallel_queries: 3,
             fast_max_sources: 5,
             standard_max_sources: 10,
             research_max_sources: 16,
+            fast_max_pages_to_fetch: 2,
+            standard_max_pages_to_fetch: 3,
+            research_max_pages_to_fetch: 5,
             default_max_evidence_tokens: 1_536,
         }
     }
@@ -483,6 +557,38 @@ impl WebConfig {
                 "web.max_parallel_queries должен быть в диапазоне 1..=8".to_string(),
             ));
         }
+        if self.fetcher.max_total_concurrent_fetches == 0
+            || self.fetcher.max_total_concurrent_fetches > 16
+        {
+            return Err(WebError::InvalidConfig(
+                "web.fetcher.max_total_concurrent_fetches должен быть в диапазоне 1..=16"
+                    .to_string(),
+            ));
+        }
+        if self.fetcher.max_per_domain_concurrent_fetches == 0
+            || self.fetcher.max_per_domain_concurrent_fetches
+                > self.fetcher.max_total_concurrent_fetches
+        {
+            return Err(WebError::InvalidConfig(
+                "web.fetcher.max_per_domain_concurrent_fetches должен быть >= 1 и <= max_total_concurrent_fetches"
+                    .to_string(),
+            ));
+        }
+        if self.fetcher.max_compressed_bytes == 0
+            || self.fetcher.max_decompressed_bytes < self.fetcher.max_compressed_bytes
+        {
+            return Err(WebError::InvalidConfig(
+                "web.fetcher.max_decompressed_bytes должен быть >= max_compressed_bytes > 0"
+                    .to_string(),
+            ));
+        }
+        if self.fetcher.allowed_ports.contains(&8080) || self.fetcher.allowed_ports.contains(&8888)
+        {
+            return Err(WebError::InvalidConfig(
+                "web.fetcher.allowed_ports не должен включать локальные сервисные порты 8080 (llama-server) и 8888 (SearXNG)"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -495,6 +601,18 @@ pub enum WebError {
     EmptyQuery,
     #[error("запрос заблокирован политикой исходящей приватности: {reason}")]
     PrivacyViolation { reason: String },
+    #[error("загрузка URL '{url}' заблокирована SSRF-политикой: {reason}")]
+    SsrfBlocked { url: String, reason: String },
+    #[error("ошибка загрузки URL '{url}': {reason}")]
+    FetchFailed { url: String, reason: String },
+    #[error("размер ответа URL '{url}' превысил лимит ({limit_bytes} байт)")]
+    BodyTooLarge { url: String, limit_bytes: usize },
+    #[error("неподдерживаемый Content-Type '{content_type}' для URL '{url}'")]
+    UnsupportedContentType { url: String, content_type: String },
+    #[error("ошибка извлечения контента из '{url}': {reason}")]
+    ExtractionFailed { url: String, reason: String },
+    #[error("неизвестный или неподтверждённый идентификатор цитаты/источника: {0}")]
+    UnknownCitationId(String),
     #[error("операция web.lookup отменена")]
     Cancelled,
     #[error("внутренняя ошибка HTTP-клиента провайдера: {0}")]
@@ -505,6 +623,12 @@ pub fn compute_snippet_sha256(snippet: &str) -> String {
     let normalized = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn compute_content_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
     format!("{:x}", hasher.finalize())
 }
 

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::web::types::{
     AspectCoverageStatus, CoverageReport, CoverageStatus, LookupBudget, LookupDepth, LookupRequest,
-    WebConfig, WebSource, WebSourceId,
+    SourceFetchStatus, WebConfig, WebSource, WebSourceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,22 +30,33 @@ pub fn build_execution_plan(request: &LookupRequest, config: &WebConfig) -> Exec
             max_queries: 1,
             max_parallel_queries: 1,
             max_sources: config.fast_max_sources.max(1),
-            // В Части 4A — сниппет-режим («Обычно до двух загружаемых страниц» допускает 0 до 4B).
-            max_pages_to_fetch: 0,
+            max_pages_to_fetch: if config.fetcher.enabled {
+                config.fast_max_pages_to_fetch
+            } else {
+                0
+            },
             max_evidence_tokens: config.default_max_evidence_tokens,
         },
         LookupDepth::Standard => LookupBudget {
             max_queries: normalized_aspects.len().clamp(1, 3),
             max_parallel_queries: config.max_parallel_queries.clamp(1, 3),
             max_sources: config.standard_max_sources.max(2),
-            max_pages_to_fetch: 0,
+            max_pages_to_fetch: if config.fetcher.enabled {
+                config.standard_max_pages_to_fetch
+            } else {
+                0
+            },
             max_evidence_tokens: config.default_max_evidence_tokens,
         },
         LookupDepth::Research => LookupBudget {
             max_queries: (normalized_aspects.len() * 2).clamp(2, 6),
             max_parallel_queries: config.max_parallel_queries.clamp(1, 4),
             max_sources: config.research_max_sources.max(4),
-            max_pages_to_fetch: 0,
+            max_pages_to_fetch: if config.fetcher.enabled {
+                config.research_max_pages_to_fetch
+            } else {
+                0
+            },
             max_evidence_tokens: config.default_max_evidence_tokens,
         },
     };
@@ -55,8 +66,13 @@ pub fn build_execution_plan(request: &LookupRequest, config: &WebConfig) -> Exec
     effective_budget.max_parallel_queries = effective_budget
         .max_parallel_queries
         .clamp(1, config.max_parallel_queries.max(1));
-    // До Части 4B реальная загрузка страниц отключена:
-    effective_budget.max_pages_to_fetch = 0;
+    if !config.fetcher.enabled {
+        effective_budget.max_pages_to_fetch = 0;
+    } else {
+        effective_budget.max_pages_to_fetch = effective_budget
+            .max_pages_to_fetch
+            .min(effective_budget.max_sources.max(1));
+    }
 
     let round1_queries = match request.depth {
         LookupDepth::Fast => {
@@ -158,9 +174,9 @@ pub fn plan_second_round_gap_queries(
     second_round
 }
 
-/// Оценивает покрытие аспектов в сниппет-режиме Части 4A.
+/// Оценивает покрытие аспектов по итогам поиска и загрузки страниц.
 /// В соответствии с п. 9: если достаточность не установлена (например, нет проверенного полного
-/// текста для Standard/Research или остались непокрытые аспекты), возвращает `CoverageStatus::Partial`,
+/// текста или остались непокрытые аспекты), возвращает `CoverageStatus::Partial`,
 /// а не выдуманный `Complete`.
 pub fn evaluate_snippet_coverage(
     request: &LookupRequest,
@@ -182,12 +198,15 @@ pub fn evaluate_snippet_coverage(
             .unwrap_or_default();
 
         let has_snippet_match = !matched_ids.is_empty();
-        // В сниппет-режиме 4A ни один источник не имеет загруженного полного текста (`NotFetched`).
         let has_verified_fulltext = matched_ids.iter().any(|id| {
             sources
                 .iter()
                 .find(|s| &s.id == id)
-                .map(|s| s.final_url.is_some() && s.content_hash.is_some())
+                .map(|s| {
+                    s.fetch_status == SourceFetchStatus::Fetched
+                        && s.final_url.is_some()
+                        && s.content_hash.is_some()
+                })
                 .unwrap_or(false)
         });
 
@@ -218,22 +237,34 @@ pub fn evaluate_snippet_coverage(
         };
     }
 
-    sufficiency_notes.push(
-        "Режим сниппетов (4A): полные страницы не загружались (fetch_status = NotFetched); точные полнотекстовые цитаты недоступны до загрузки документа."
-            .to_string(),
-    );
+    let fetched_count = sources
+        .iter()
+        .filter(|s| s.fetch_status == SourceFetchStatus::Fetched)
+        .count();
 
-    if !plan.snippet_sufficient_for_primary_answer {
+    if fetched_count == 0 {
+        sufficiency_notes.push(
+            "Режим сниппетов: полные страницы не загружены; точные полнотекстовые цитаты недоступны до загрузки документа."
+                .to_string(),
+        );
+    } else {
         sufficiency_notes.push(format!(
-            "Профиль {:?} требует верификации по полному тексту страниц; в сниппет-режиме статус покрытия ограничен Partial.",
+            "Загружено и извлечено полных документов: {} из {}.",
+            fetched_count,
+            sources.len()
+        ));
+    }
+
+    if !plan.snippet_sufficient_for_primary_answer
+        && !aspects_report.iter().all(|a| a.has_verified_fulltext)
+    {
+        sufficiency_notes.push(format!(
+            "Профиль {:?} требует верификации по полному тексту страниц для всех аспектов; статус покрытия ограничен Partial.",
             plan.depth
         ));
     }
 
-    // Даже в Fast-профиле сниппеты дают лишь предварительное покрытие; если есть пропущенные аспекты
-    // или профиль требует больше чем сниппет — строго Partial.
     let status = if unverified_or_missing_aspects.is_empty()
-        && plan.snippet_sufficient_for_primary_answer
         && aspects_report.iter().all(|a| a.has_verified_fulltext)
     {
         CoverageStatus::Complete
@@ -251,7 +282,7 @@ pub fn evaluate_snippet_coverage(
     }
 }
 
-fn normalize_aspects(primary_query: &str, explicit_aspects: &[String]) -> Vec<String> {
+pub(crate) fn normalize_aspects(primary_query: &str, explicit_aspects: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
 

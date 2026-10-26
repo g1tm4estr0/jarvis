@@ -18,6 +18,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_test_engine(searxng_url: String) -> WebLookupEngine {
     let mut cfg = WebConfig::default();
+    cfg.fetcher.enabled = false;
     cfg.searxng.base_url = searxng_url;
     cfg.searxng.max_retries = 0;
     cfg.searxng.request_timeout_ms = 3_500;
