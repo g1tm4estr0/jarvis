@@ -11,12 +11,11 @@ use strsim::jaro_winkler;
 use crate::error::StorageError;
 use crate::skills::types::VerificationState;
 use crate::wiki::models::{
-    Claim, ClaimId, FragmentId, FreshnessStatus, Page, PageId, PageRevision, RelationEndpointKind,
-    RelationType, RevisionId, SourceId,
+    Claim, ClaimId, FragmentId, FreshnessStatus, Page, PageId, RelationType, RevisionId, SourceId,
 };
 use crate::wiki::repository::{get_page, get_page_revision, list_active_pages, list_claims_for_page};
 use crate::wiki::semantic::{QueryEmbeddingCache, QueryEmbeddingCacheKey, SemanticIndex};
-use crate::wiki::stemmer::{NormalizedTextOutput, RussianNormalizer, NORMALIZER_VERSION};
+use crate::wiki::stemmer::{NormalizedTextOutput, RussianNormalizer};
 
 /// Документированные веса колонок BM25 для виртуальной таблицы `wiki_sections_fts`:
 /// Колонки FTS5: `(section_id UNINDEXED, page_id UNINDEXED, revision_id UNINDEXED,
@@ -599,7 +598,7 @@ pub fn retrieve_from_conn(
     }
 
     // 5. Расширение по допустимым типам графа (по умолчанию 1 переход; 2-й переход только при пробеле)
-    let (graph_Expanded, graph_nodes_visited, graph_edges_traversed) = expand_graph_bounded(
+    let (graph_expanded, graph_nodes_visited, graph_edges_traversed) = expand_graph_bounded(
         conn,
         &pages_by_id,
         &seed_pages,
@@ -608,7 +607,7 @@ pub fn retrieve_from_conn(
         config,
     )?;
 
-    for (sec_id, pid, rev_id, reason, score) in graph_Expanded {
+    for (sec_id, pid, rev_id, reason, score) in graph_expanded {
         section_candidates
             .entry(sec_id)
             .or_insert((pid, rev_id, reason, score));

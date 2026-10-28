@@ -1,20 +1,19 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 4B (PublicWebFetcher, SSRF, 4-уровневый кэш и HTML-экстрактор)
-Сделано в Этапе 4B:
-- `src/web/ssrf.rs`: `SsrfPolicy`, `SsrfGuard` (на базе `hickory-resolver`) и `SsrfSafeReqwestResolver` — блокировка приватных/loopback/link-local/ULA/IPv4-mapped IPv6 адресов, учётных данных в URL, сервисных портов (`8080`, `8888`), DNS rebinding и редиректов во внутреннюю сеть.
-- `src/web/fetcher.rs`: `PublicWebFetcher` (`no_proxy()`, строгий TLS, ручной контроль каждого hop редиректа, общий и per-domain семафоры + `TokenBucketLimiter`, потоковый лимит тела, фильтр `Content-Type`, условные заголовки `ETag`/`Last-Modified`).
-- `src/web/cache.rs`: 4 отдельных кэша (`Search result`, `HTTP document`, `Extracted text`, `Selected evidence`) с версиями парсера и запретом выдачи `Stale` кэша как свежего подтверждения для актуальных запросов.
-- `src/web/extractor.rs` и `src/web/mod.rs`: детерминированный `HtmlExtractor` (`scraper`, очистка boilerplate, локатор `DocumentSection`, маркировка prompt injection), интеграция в `WebLookupEngine`, проверка ID цитат (`verify_citation_id`) и экспорт `WebSourceSnapshotCandidate` для Wiki.
-- `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`: 6 интеграционных тестов всех сценариев п. 10 (все зелёные).
+# HANDOFF после Этапа 5A (SkillDescriptor, базовый каталог v1 и 10-шаговый SkillExecutor)
+Сделано в Этапе 5A:
+- `src/skills/types.rs`: полный паспорт `SkillDescriptor` (п. 1 `5.md`) с `validate_contract()`, встроенными `test_cases`, `SideEffectClass`, `ApprovalRequirement`, `SkillResultLimits` и структурированным результатом `SkillExecutionResult` (п. 6 `5.md`).
+- `src/skills/catalog.rs`: статический реестр `SkillCatalog` (без `dlopen`) с проверкой контрактов и smoke-тестов при регистрации, двухфазным поиском по описаниям/алиасам/намерениям (+ опциональный `SkillSemanticSearchAdapter`) без утечки полных JSON-схем в карточки поиска и подгрузкой схем (`load_selected_schemas`) только после отбора.
+- `src/skills/builtin.rs`: 6 навыков базового каталога v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search` + дескрипторы `jobs.list` и `telegram.notify_owner`) со схемами на базе `schemars` и защитой от обхода путей и инъекций.
+- `src/skills/executor.rs` и `src/core/orchestrator.rs`: 10-шаговый `SkillExecutor` (JSON Schema + семантика + `resolve_targets` + `SecurityPolicy` + блокировка `ApprovalRequired` до 5B + таймаут + запись `SkillExecutionResult` в SQLite) и интеграционные тесты `tests/stage5a_skills_catalog_and_executor_tests.rs`.
 Не сделано (предмет следующих частей):
-- Оформление `web.lookup` и локальных инструментов как навыков `Skill` в реестре `skills` с JSON Schema валидацией — предмет Этапа 5A.
-- Полный `ResponseGate` / `ClaimVerifier` и подсистема пользовательских подтверждений `ApprovalManager` — предмет Этапа 5B.
-Ветка/тег: `stage-4b` → `main` / `done-4b`.
+- Голосовой конвейер (Части 7A, 7B, 8, 9 по маршруту §11 Ядра).
+- Исполнение `jobs.list` и транспорт `telegram.notify_owner` (Этап 6), а также полная верификация `ClaimVerifier`, финальный `PublicationGate` и интерактивные подтверждения `ApprovalManager` (Часть 5B).
+Ветка/тег: `stage-5a` → `main` / `done-5a`.
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
 Ловушки:
-- `PublicWebFetcher` никогда не должен использоваться для обращения к локальным `llama-server` (`:8080`) или `SearXNG` (`:8888`) — для них существуют отдельные доверенные клиенты.
-- Полнотекстовые выдержки из `HtmlExtractor` остаются `VerificationState::Unverified` (с меткой `untrusted_external_web_content`) до прохождения верификатора Этапа 5B.
-Первый шаг следующей части (Этап 5A по §11 Ядра):
-- Прочитать `Ядро.md`, задание Этапа 5 (`5.md`), `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план Части 5A без кода.
+- `skills.search` на этапе поиска возвращает только компактные `SkillCatalogSearchHit`; полные JSON-схемы запрашиваются явно через `load_schemas_for` / `load_selected_schemas`.
+- В `wiki.read` идентификатор `page_id_or_slug` принимает только логический UUID или `slug` (любые пути ФС, слэши и `..` отклоняются на шаге 5 `check_semantic_constraints`).
+Первый шаг следующей части (Этап 7A по §11 Ядра):
+- Прочитать `Ядро.md`, задание Этапа 7 (`7.md`), `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план Части 7A без кода.

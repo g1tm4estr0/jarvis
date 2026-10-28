@@ -1,14 +1,14 @@
 // src/core/orchestrator.rs
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
-use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use serde_json::Value;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::config::LimitsConfig;
 use crate::core::events::UiEvent;
 use crate::core::request::{
-    GenerationId, OperationOutcome, RequestContext, RequestOutcome, RequestState, TextSource,
+    GenerationId, RequestContext, RequestOutcome, RequestState, TextSource,
 };
 use crate::error::CoreError;
 use crate::llm::protocol::{
@@ -16,25 +16,24 @@ use crate::llm::protocol::{
 };
 use crate::llm::scheduler::LlmScheduler;
 use crate::security::identity::IdentityContext;
-use crate::security::policy::{PolicyDecision, SecurityPolicy};
+use crate::security::policy::SecurityPolicy;
+use crate::skills::catalog::SkillCatalog;
+use crate::skills::executor::{CompletedToolCall, SkillExecutor};
 use crate::skills::gate::PassThroughGate;
-use crate::skills::types::{Skill, SkillContext};
+use crate::skills::types::{Skill, SkillError};
 use crate::storage::db::StorageDb;
-use crate::storage::repositories::{
-    append_operation_event_tx, complete_operation_tx, insert_approval_tx, insert_operation_tx,
-    update_request_state_tx, ApprovalRecord,
-};
+use crate::storage::repositories::update_request_state_tx;
 
-/// Оркестратор жизненного цикла запроса и цикла вызовов инструментов (п. 10 `1.md`).
+/// Оркестратор жизненного цикла запроса и цикла вызовов инструментов (п. 10 `1.md` + Этап 5A).
 #[derive(Clone)]
 pub struct Orchestrator {
     scheduler: Arc<LlmScheduler>,
     storage: StorageDb,
-    policy: SecurityPolicy,
     gate: PassThroughGate,
     limits: LimitsConfig,
     ui_tx: broadcast::Sender<UiEvent>,
-    skills: Arc<RwLock<BTreeMap<String, Arc<dyn Skill>>>>,
+    catalog: SkillCatalog,
+    executor: SkillExecutor,
 }
 
 impl Orchestrator {
@@ -46,58 +45,45 @@ impl Orchestrator {
         limits: LimitsConfig,
         ui_tx: broadcast::Sender<UiEvent>,
     ) -> Self {
+        let catalog = SkillCatalog::new();
+        let executor = SkillExecutor::new(
+            catalog.clone(),
+            policy,
+            storage.clone(),
+            ui_tx.clone(),
+        );
         Self {
             scheduler,
             storage,
-            policy,
             gate,
             limits,
             ui_tx,
-            skills: Arc::new(RwLock::new(BTreeMap::new())),
+            catalog,
+            executor,
         }
+    }
+
+    pub fn catalog(&self) -> &SkillCatalog {
+        &self.catalog
+    }
+
+    pub fn executor(&self) -> &SkillExecutor {
+        &self.executor
     }
 
     pub fn register_skill(&self, skill: Arc<dyn Skill>) {
-        let mut map = self
-            .skills
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.insert(skill.descriptor().name.clone(), skill);
+        if self.catalog.register(skill.clone()).is_err() {
+            self.catalog.register_unchecked(skill);
+        }
     }
 
     pub fn get_skill(&self, name: &str) -> Option<Arc<dyn Skill>> {
-        let map = self
-            .skills
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(name).cloned()
+        self.catalog.get(name)
     }
 
     fn build_tools_spec(&self) -> Option<Vec<Value>> {
-        let map = self
-            .skills
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.is_empty() {
-            return None;
-        }
-        let specs = map
-            .values()
-            .map(|skill| {
-                let d = skill.descriptor();
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": d.name,
-                        "description": d.description,
-                        "parameters": d.parameters_json_schema,
-                    }
-                })
-            })
-            .collect();
-        Some(specs)
+        self.catalog.build_llm_tools_spec_for(None)
     }
-
     fn emit_ui(&self, ev: UiEvent) {
         let _ = self.ui_tx.send(ev);
     }
@@ -330,212 +316,99 @@ impl Orchestrator {
         call: &AssembledToolCall,
         failed_args_counts: &mut HashMap<(String, String), u32>,
     ) -> Result<String, CoreError> {
-        let canonical_args = serde_json::to_string(&call.arguments_json)
-            .unwrap_or_else(|_| "{}".to_string());
-        let args_hash = SecurityPolicy::compute_args_sha256(&canonical_args);
+        let completed_call = CompletedToolCall::from_assembled(call);
+        let args_hash = completed_call.canonical_args_sha256();
 
-        let Some(skill) = self.get_skill(&call.name) else {
-            let count = failed_args_counts
-                .entry((call.name.clone(), args_hash))
-                .and_modify(|c| *c += 1)
-                .or_insert(1);
-            if *count >= ctx.tool_budget.max_identical_failed_args {
-                return Err(CoreError::ResourceRejected(format!(
-                    "repeated unknown tool '{}' {} times",
-                    call.name, count
-                )));
-            }
-            return Ok(format!("error: unknown tool '{}'", call.name));
-        };
-
-        // Шаг валидации аргументов (с защитой от повтора одинаковых ошибочных аргументов, п. 10 `1.md`)
-        let validated_args = match skill.validate_args(&canonical_args) {
-            Ok(v) => v,
-            Err(validation_err) => {
-                let count = failed_args_counts
-                    .entry((call.name.clone(), args_hash))
-                    .and_modify(|c| *c += 1)
-                    .or_insert(1);
-                if *count >= ctx.tool_budget.max_identical_failed_args {
-                    return Err(CoreError::ResourceRejected(format!(
-                        "tool '{}' failed validation {} times with identical arguments: {}",
-                        call.name, count, validation_err
-                    )));
-                }
-                return Ok(format!("validation_error: {validation_err}"));
-            }
-        };
-
-        // Шаг проверки security policy (п. 9 и п. 10 `1.md`)
-        let desc = skill.descriptor();
-        let decision = self.policy.evaluate(
-            identity,
-            desc.required_capability,
-            &desc.name,
-            &canonical_args,
-            &desc.description,
-        );
-
-        let requires_approval = matches!(decision, PolicyDecision::ApprovalRequired(_));
-        let op_id = ctx.spawn_operation_id();
-        let req_id = ctx.request_id;
-        let user_id = ctx.user_id;
-        let skill_name = desc.name.clone();
-        let args_for_db = canonical_args.clone();
-        let hash_for_db = args_hash.clone();
-
-        // Короткая транзакция регистрации операции в БД (инвариант N8)
-        self.storage
-            .execute_write(move |tx| {
-                insert_operation_tx(
-                    tx,
-                    op_id,
-                    req_id,
-                    user_id,
-                    &skill_name,
-                    &args_for_db,
-                    &hash_for_db,
-                    requires_approval,
-                )
-            })
+        match self
+            .executor
+            .execute_tool_call(ctx, identity, &completed_call)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        match decision {
-            PolicyDecision::Denied(denied) => {
-                let details = json!({ "denied_reason": denied.reason }).to_string();
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        complete_operation_tx(tx, op_id, OperationOutcome::Failed, &details, None)
-                    })
-                    .await;
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome: OperationOutcome::Failed,
-                });
-                return Err(CoreError::ResourceRejected(format!(
-                    "policy denied tool '{}': {}",
-                    desc.name, denied.reason
-                )));
-            }
-            PolicyDecision::ApprovalRequired(req_info) => {
-                // До этапа 5B подтверждения недоступны: фиксируем запрос в БД, переводим в AwaitingApproval и блокируем исполнение (§5 и §6 Ядра).
-                if ctx.state.can_transition_to(RequestState::AwaitingApproval) {
-                    self.persist_state(ctx, RequestState::AwaitingApproval, None, None)
-                        .await?;
-                }
-                let summary = format!(
-                    "{} ({})",
-                    req_info.target_summary, req_info.effect_summary
-                );
-                let now_str = jiff::Timestamp::now().to_string();
-                let approval_rec = ApprovalRecord {
-                    operation_id: op_id.to_string(),
-                    user_id: user_id.to_string(),
-                    nonce: Uuid::now_v7().to_string(),
-                    summary: summary.clone(),
-                    args_hash: req_info.arguments_hash_sha256.clone(),
-                    status: "blocked_until_stage_5b".to_string(),
-                    expires_at: now_str.clone(),
-                    decided_at: None,
-                    created_at: now_str,
-                };
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        insert_approval_tx(tx, &approval_rec)?;
-                        complete_operation_tx(
-                            tx,
-                            op_id,
-                            OperationOutcome::Failed,
-                            "{\"reason\":\"approvals_unavailable_until_stage_5b\"}",
-                            None,
-                        )
-                    })
-                    .await;
-                self.emit_ui(UiEvent::ApprovalRequested {
-                    operation: op_id,
-                    summary,
-                });
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome: OperationOutcome::Failed,
-                });
-                return Err(CoreError::ApprovalsUnavailable);
-            }
-            PolicyDecision::Allow => {}
-        }
-
-        let skill_ctx = SkillContext {
-            request_id: ctx.request_id,
-            operation_id: op_id,
-            user_id: ctx.user_id,
-            session_id: ctx.session_id,
-            cancel_token: ctx.cancel_token.clone(),
-        };
-
-        let exec_res = skill.execute(validated_args, skill_ctx).await;
-
-        match exec_res {
-            Ok(output) => {
-                // Ограничение размера результата инструмента (п. 10 `1.md`)
-                let bounded_content = Self::truncate_utf8_bytes(
-                    &output.content,
-                    ctx.tool_budget.max_tool_result_bytes,
-                );
-                let details = json!({
-                    "bytes": bounded_content.len(),
-                    "contains_external_claims": output.contains_external_claims
-                })
-                .to_string();
-
-                self.storage
-                    .execute_write(move |tx| {
-                        append_operation_event_tx(tx, op_id, "executed", &details)?;
-                        complete_operation_tx(tx, op_id, OperationOutcome::Succeeded, &details, None)
-                    })
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome: OperationOutcome::Succeeded,
-                });
-
-                Ok(bounded_content)
-            }
-            Err(err) => {
-                // Инварианты N3 и N11: вызов инструмента не равен успеху; ошибка/отмена фиксируется честно.
-                let outcome = if matches!(err, CoreError::Cancelled) {
-                    OperationOutcome::UnknownOutcome
+        {
+            Ok(exec_result) => {
+                // Для простых диагностических навыков без внешних утверждений (например, local_status_echo)
+                // сохраняем компактный текстовый возврат, а для структурированных навыков — JSON наблюдения.
+                if let Some(plain_str) = exec_result
+                    .structured_output
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|_| !exec_result.contains_external_claims && exec_result.evidence.is_empty())
+                {
+                    Ok(crate::skills::types::truncate_utf8_bytes(
+                        plain_str,
+                        ctx.tool_budget.max_tool_result_bytes,
+                    ))
                 } else {
-                    OperationOutcome::Failed
-                };
-                let details = json!({ "error": err.to_string() }).to_string();
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        complete_operation_tx(tx, op_id, outcome, &details, None)
-                    })
-                    .await;
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome,
-                });
-                Err(err)
+                    Ok(exec_result.to_llm_observation_json(ctx.tool_budget.max_tool_result_bytes))
+                }
             }
+            Err(skill_err) => match skill_err {
+                SkillError::UnknownTool { ref tool_id }
+                | SkillError::VersionMismatch { ref tool_id, .. } => {
+                    let count = failed_args_counts
+                        .entry((tool_id.clone(), args_hash))
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    if *count >= ctx.tool_budget.max_identical_failed_args {
+                        return Err(CoreError::ResourceRejected(format!(
+                            "repeated unknown or mismatched tool '{}' {} times",
+                            tool_id, count
+                        )));
+                    }
+                    Ok(format!("error: {skill_err}"))
+                }
+                SkillError::InvalidJson {
+                    ref tool_id,
+                    ref reason,
+                }
+                | SkillError::SchemaValidationFailed {
+                    ref tool_id,
+                    ref reason,
+                }
+                | SkillError::SemanticConstraintViolation {
+                    ref tool_id,
+                    ref reason,
+                }
+                | SkillError::TargetResolutionFailed {
+                    ref tool_id,
+                    ref reason,
+                } => {
+                    let count = failed_args_counts
+                        .entry((tool_id.clone(), args_hash))
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    if *count >= ctx.tool_budget.max_identical_failed_args {
+                        return Err(CoreError::ResourceRejected(format!(
+                            "tool '{}' failed validation {} times with identical arguments: {}",
+                            tool_id, count, reason
+                        )));
+                    }
+                    Ok(format!("validation_error: {reason}"))
+                }
+                SkillError::SkillUnavailable { reason, .. } => {
+                    Ok(format!("unavailable_error: {reason}"))
+                }
+                SkillError::PolicyDenied {
+                    tool_id, reason, ..
+                } => Err(CoreError::ResourceRejected(format!(
+                    "policy denied tool '{}': {}",
+                    tool_id, reason
+                ))),
+                SkillError::ApprovalBlockedUntil5B { .. } => Err(CoreError::ApprovalsUnavailable),
+                SkillError::Cancelled { .. } => Err(CoreError::Cancelled),
+                SkillError::Timeout {
+                    tool_id,
+                    timeout_ms,
+                } => Err(CoreError::ResourceRejected(format!(
+                    "tool '{tool_id}' timed out after {timeout_ms} ms"
+                ))),
+                SkillError::ResultSchemaValidationFailed { tool_id, reason }
+                | SkillError::ExecutionFailed { tool_id, reason }
+                | SkillError::InvalidDescriptor { tool_id, reason } => {
+                    Err(CoreError::ResourceRejected(format!(
+                        "tool '{tool_id}' execution error: {reason}"
+                    )))
+                }
+            },
         }
-    }
-
-    fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
-        if input.len() <= max_bytes {
-            return input.to_string();
-        }
-        let mut end = max_bytes;
-        while end > 0 && !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...[truncated]", &input[..end])
     }
 }
