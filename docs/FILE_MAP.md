@@ -1,5 +1,5 @@
 <!-- docs/FILE_MAP.md -->
-# FILE_MAP (обновлено: этап 4B / done-4b)
+# FILE_MAP (обновлено: этап 5A / done-5a)
 
 ## Корень
 - `Cargo.toml` — workspace, пакет `jarvis`; features: `telegram`, `web-ui`, `voice`, `oww`, `semantic`, `tts-sidecar`; exclude: `tools/dep_probe`, `overlay/src-tauri`; bench: `wiki_retrieval_bench`. Статус: done.
@@ -13,104 +13,95 @@
 - `src/error.rs` — `ConfigError`, `LlmError`, `CoreError`, `StorageError`, `AppError` (включая `Web(#[from] WebError)`). Статус: done.
 - `src/config.rs` — `AppConfig { llm, limits, cpu_pool, storage, wiki, web: WebConfig (#[serde(default)]), telemetry, paths }`, `SecretsConfig`, `LoadedConfig`; `load`, `validate`, `to_effective_non_secret_toml`; `SecretsConfig::validate`. Статус: done.
 
-## Core / Security / Skills / Storage / Telemetry / Adapters / LLM / Wiki
-- `src/core/*` — `CoreHandle`, `RequestContext`, `UiEvent`, `PrioritySchedulerQueue`, `CpuPool`, `ResourceGovernor`, `EntityLockManager`, `Orchestrator`, `ShutdownReport`. Статус: done.
+## Core / Security / Storage / Telemetry / Adapters / LLM / Wiki / Web
+- `src/core/*` — `CoreHandle`, `RequestContext`, `UiEvent`, `PrioritySchedulerQueue`, `CpuPool`, `ResourceGovernor`, `EntityLockManager`, `Orchestrator` (теперь владеет `SkillCatalog` и `SkillExecutor`; методы `catalog(&self) -> &SkillCatalog`, `executor(&self) -> &SkillExecutor`, `register_skill`, `get_skill`, `run_request`), `ShutdownReport`. Статус: done.
 - `src/security/*` — `TrustSource`, `IdentityContext`, `ApprovalVote`, `ApprovalDecision`, `Capability`, `ApprovalRequired`, `Denied`, `PolicyDecision`, `PolicyError`, `SecurityPolicy`. Статус: done.
-- `src/skills/*` — `VerificationState`, `SpeechPolicy`, `ResponseSegment`, `SkillRiskClass`, `SkillDescriptor`, `SkillContext`, `SkillExecutionOutput`, trait `Skill`, `EchoReadOnlyTestSkill`, `GateMode`, `PassThroughGate`. Статус: partial (5A/5B).
-- `src/storage/*`, `src/telemetry/*`, `src/adapters/*` — done.
-- `src/llm/*` — `LlamaHttpClient`, `SseByteStreamDecoder`, `LlmRequest`, `LlmEvent`, `StatefulOutputParser`, `LlmScheduler`, `TokenBudgetManager`, `PromptBuilder`, `EvidenceBlock`. Статус: done.
-- `src/wiki/*` — `WikiEngine`, `RussianNormalizer`, `SemanticIndex`, `WikiRetriever`, `ContextItem`, `ContextCandidates` и модули конвейера 2A/2B/3. Статус: done.
+- `src/storage/*`, `src/telemetry/*`, `src/adapters/*`, `src/llm/*`, `src/wiki/*`, `src/web/*` — статус: done.
 
-## Web (Этапы 4A + 4B — done)
+## Skills (Этап 5A — done; полный gate/verifier/approvals — 5B)
 
-## src/web/mod.rs — фасад и координатор `WebLookupEngine`, статус: done
-- `pub mod cache; pub mod extractor; pub mod fetcher; pub mod privacy; pub mod profiles; pub mod provider; pub mod ssrf; pub mod types;`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WebSourceSnapshotCandidate { pub source_id: WebSourceId, pub final_url: String, pub title: String, pub fetched_at: Option<Timestamp>, pub content_hash: String, pub clean_text: String }`
-- `#[derive(Clone)] pub struct WebLookupEngine`
-  - `pub fn new(config: WebConfig, primary_provider: Arc<dyn SearchProvider>, experimental_fallback_provider: Option<Arc<dyn SearchProvider>>, privacy_guard: Arc<OutboundPrivacyGuard>) -> Self`
-  - `pub fn with_fetcher_and_cache(config: WebConfig, primary_provider: Arc<dyn SearchProvider>, experimental_fallback_provider: Option<Arc<dyn SearchProvider>>, privacy_guard: Arc<OutboundPrivacyGuard>, fetcher: Arc<PublicWebFetcher>, cache: Arc<WebCacheStore>) -> Self`
-  - `pub fn with_cpu_pool(self, cpu_pool: CpuPool) -> Self`
-  - `pub fn from_config(config: WebConfig, known_secrets: Vec<String>) -> Result<Self, WebError>`
-  - `pub fn config(&self) -> &WebConfig`
-  - `pub fn privacy_guard(&self) -> &Arc<OutboundPrivacyGuard>`
-  - `pub fn cache(&self) -> &Arc<WebCacheStore>`
-  - `pub async fn lookup(&self, request: LookupRequest, cancel: CancellationToken) -> Result<EvidencePacket, WebError>`
-  - `pub fn verify_citation_id<'a>(&self, packet: &'a EvidencePacket, citation_id: &str) -> Result<(&'a EvidenceItem, &'a WebSource), WebError>`
-  - `pub fn export_verified_snapshot_candidate(&self, packet: &EvidencePacket, source_id: &WebSourceId) -> Option<WebSourceSnapshotCandidate>`
-  - `pub async fn to_prompt_evidence_blocks(&self, packet: &EvidencePacket, max_evidence_tokens: u32, budget_mgr: Option<&TokenBudgetManager>) -> Vec<EvidenceBlock>`
-  - `pub async fn check_primary_provider_health(&self, cancel: CancellationToken) -> ProviderHealthReport`
+## src/skills/mod.rs — фасад подсистемы навыков, каталога, исполнителя и шлюза публикации, статус: partial (5A done, 5B planned)
+- `pub mod builtin; pub mod catalog; pub mod executor; pub mod gate; pub mod types;`
+- Реэкспорт всех публичных типов из `builtin`, `catalog`, `executor`, `gate`, `types`.
 
-## src/web/types.rs — типы контракта `web.lookup`, конфигурации провайдеров/fetcher/cache и `EvidencePacket`, статус: done
-- `pub mod ts_serde` (`serialize`, `deserialize`), `pub mod opt_ts_serde` (`serialize`, `deserialize`)
-- `WebSourceId`, `EvidenceId`, `LookupDepth`, `AnswerForm`, `FreshnessRequirement`, `LookupBudget`, `LookupPrivacyContext`, `LookupRequest`, `SourceKind`, `SourceFetchStatus`, `WebSource`, `EvidenceKind`, `EvidenceLocator`, `EvidenceItem`, `AspectCoverageStatus`, `CoverageStatus`, `CoverageReport`, `UnavailableReason`, `ProviderEngineDegradation`, `LookupAvailability`, `EvidencePacket`
-- `SearxngConfig`, `DuckDuckGoHtmlConfig`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct FetcherConfig { pub enabled: bool, pub user_agent: String, pub connect_timeout_ms: u64, pub page_timeout_ms: u64, pub max_total_concurrent_fetches: usize, pub max_per_domain_concurrent_fetches: usize, pub min_domain_interval_ms: u64, pub max_redirects: usize, pub max_compressed_bytes: usize, pub max_decompressed_bytes: usize, pub max_html_parse_bytes: usize, pub allowed_ports: Vec<u16>, pub allow_http: bool }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WebCacheConfig { pub enabled: bool, pub max_search_entries: usize, pub max_http_documents: usize, pub max_extracted_documents: usize, pub max_evidence_entries: usize, pub default_search_ttl_secs: u64, pub default_document_ttl_secs: u64 }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WebConfig { pub searxng: SearxngConfig, pub duckduckgo_html: DuckDuckGoHtmlConfig, pub fetcher: FetcherConfig, pub cache: WebCacheConfig, pub default_deadline_ms: u64, pub max_parallel_queries: usize, pub fast_max_sources: usize, pub standard_max_sources: usize, pub research_max_sources: usize, pub fast_max_pages_to_fetch: usize, pub standard_max_pages_to_fetch: usize, pub research_max_pages_to_fetch: usize, pub default_max_evidence_tokens: u32 }`
-  - `pub fn validate(&self) -> Result<(), WebError>`
-- `#[derive(Debug, Error)] pub enum WebError { InvalidConfig(String), EmptyQuery, PrivacyViolation { reason: String }, SsrfBlocked { url: String, reason: String }, FetchFailed { url: String, reason: String }, BodyTooLarge { url: String, limit_bytes: usize }, UnsupportedContentType { url: String, content_type: String }, ExtractionFailed { url: String, reason: String }, UnknownCitationId(String), Cancelled, HttpClientBuild(String) }`
-- `pub fn compute_snippet_sha256(snippet: &str) -> String`
-- `pub fn compute_content_sha256(bytes: &[u8]) -> String`
-- `pub(crate) fn split_http_url(raw: &str) -> Option<(&str, &str, &str)>`
+## src/skills/types.rs — канонические типы паспорта навыка `SkillDescriptor`, результата `SkillExecutionResult` и трейта `Skill`, статус: done
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum VerificationState { Unverified, Assumption, Supported, Disputed }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum SpeechPolicy { LowRiskStreaming, VerifyBeforeSpeak, TextOnly }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ResponseSegment { pub request: RequestId, pub generation: GenerationId, pub sequence: u32, pub text: String, pub verification_state: VerificationState, pub speech_policy: SpeechPolicy }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum SkillRiskClass { ReadOnly, MutatingRequiresApproval }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum SideEffectClass { ReadOnly, LocalStateMutation, ExternalNetworkRead, ExternalCommunication }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillRetryPolicy { pub max_retries: u32, pub backoff_ms: u64, pub retry_on_timeout: bool }` (`pub const fn no_retry() -> Self`, `pub const fn read_only_default() -> Self`)
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct IdempotencyCapabilities { pub is_idempotent: bool, pub supports_dedup_key: bool, pub safe_to_replay_on_unknown_outcome: bool }` (`pub const fn pure_read_only() -> Self`, `pub const fn non_idempotent_external() -> Self`)
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum ApprovalRequirement { Never, ConditionalPolicy, AlwaysHighImpact }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillResultLimits { pub max_output_bytes: usize, pub max_items: usize }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillSmokeTestCase { pub name: String, pub args_json: Value, pub expect_schema_valid: bool, pub expect_semantic_valid: bool }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SkillDescriptor { pub name: String, pub description: String, pub required_capability: Capability, pub risk_class: SkillRiskClass, pub read_only: bool, pub parameters_json_schema: Value, pub id: String, pub version: String, pub semantic_description: String, pub aliases: Vec<String>, pub intent_examples: Vec<String>, pub result_json_schema: Value, pub capabilities: BTreeSet<Capability>, pub side_effect_class: SideEffectClass, pub timeout_ms: u64, pub retry_policy: SkillRetryPolicy, pub idempotency: IdempotencyCapabilities, pub approval_requirement: ApprovalRequirement, pub result_limits: SkillResultLimits, pub test_cases: Vec<SkillSmokeTestCase> }`
+  - `pub fn validate_contract(&self) -> Result<(), SkillError>`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct ResolvedTarget { pub kind: String, pub identifier: String, pub summary: String }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum ObservedEffect { NoneReadOnly, ReadItems { count: usize }, BlockedBeforeExecution { reason: String }, ExternalAction { summary: String } }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum Retryability { Retryable, NonRetryable, RequiresNewApproval, UnsafeUnknownOutcome }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillEvidenceRef { pub evidence_id: String, pub source_id: String, pub locator_summary: String, pub verification_state: VerificationState }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SkillExecutionResult { pub operation_id: OperationId, pub tool_id: String, pub tool_version: String, pub outcome: OperationOutcome, pub provider_reference: Option<String>, pub observed_effect: ObservedEffect, pub safe_summary: String, pub retryability: Retryability, pub evidence: Vec<SkillEvidenceRef>, pub structured_output: Value, pub contains_external_claims: bool }`
+  - `pub fn to_llm_observation_json(&self, max_bytes: usize) -> String`
+- `#[derive(Debug, Clone)] pub struct SkillContext { pub request_id: RequestId, pub operation_id: OperationId, pub user_id: UserId, pub session_id: SessionId, pub cancel_token: CancellationToken }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SkillExecutionOutput { pub content: String, pub contains_external_claims: bool, pub structured_output: Option<Value>, pub outcome: OperationOutcome, pub provider_reference: Option<String>, pub observed_effect: ObservedEffect, pub safe_summary: String, pub retryability: Retryability, pub evidence: Vec<SkillEvidenceRef> }`
+  - `pub fn plain_read_only(content: String, contains_external_claims: bool) -> Self`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)] pub enum SkillError { InvalidDescriptor { tool_id: String, reason: String }, UnknownTool { tool_id: String }, VersionMismatch { tool_id: String, requested: String, registered: String }, InvalidJson { tool_id: String, reason: String }, SchemaValidationFailed { tool_id: String, reason: String }, ResultSchemaValidationFailed { tool_id: String, reason: String }, SemanticConstraintViolation { tool_id: String, reason: String }, TargetResolutionFailed { tool_id: String, reason: String }, PolicyDenied { tool_id: String, capability: Capability, reason: String }, ApprovalBlockedUntil5B { tool_id: String, capability: Capability, summary: String }, SkillUnavailable { tool_id: String, reason: String }, Timeout { tool_id: String, timeout_ms: u64 }, Cancelled { tool_id: String }, ExecutionFailed { tool_id: String, reason: String } }`
+- `pub fn validate_value_against_schema(schema: &Value, instance: &Value) -> Result<(), String>`
+- `pub fn contains_forbidden_control_or_traversal(s: &str, check_path_traversal: bool) -> Option<&'static str>`
+- `pub trait Skill: Send + Sync` (`fn descriptor`, `fn validate_args`, `fn check_semantic_constraints`, `fn resolve_targets`, `fn execute`)
+- `pub struct ToolCandidate { pub call_id: String, pub tool_name: String, pub arguments_json: String }`
+- `pub struct EchoReadOnlyTestSkill` (`pub fn new() -> Self`, implements `Skill`)
 
-## src/web/ssrf.rs — SSRF-политика, классификация IPv4/IPv6/IPv4-mapped адресов и DNS-резолвер, статус: done
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum SsrfBlockReason { UnsupportedScheme, CredentialsInUrl, MissingHost, ForbiddenPort(u16), ForbiddenHostname, LoopbackAddress, PrivateNetworkAddress, LinkLocalAddress, UnspecifiedAddress, MulticastOrBroadcastAddress, DocumentationOrReservedAddress, Ipv6UniqueLocalAddress, Ipv4MappedDisallowedAddress, DnsResolutionEmpty, DnsResolutionFailed }`
-- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct SsrfPolicy { pub allow_http: bool, pub allowed_ports: Vec<u16>, pub allow_loopback_for_tests: bool }`
-  - `pub fn strict_public(allow_http: bool, allowed_ports: Vec<u16>) -> Self`
-  - `pub fn validate_url_syntax(&self, raw_url: &str) -> Result<Url, (SsrfBlockReason, String)>`
-  - `pub fn validate_parsed_url(&self, url: &Url) -> Result<u16, (SsrfBlockReason, String)>`
-  - `pub fn validate_ip(&self, ip: IpAddr) -> Result<(), SsrfBlockReason>`
-- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct VerifiedUrlTarget { pub canonical_url: Url, pub host: String, pub port: u16, pub verified_addrs: Vec<SocketAddr> }`
-- `pub trait HostDnsResolver: Send + Sync` (`fn resolve_host`)
-- `pub struct HickoryDnsResolver` (`pub fn new_system() -> Result<Self, WebError>`)
-- `pub struct SsrfGuard` (`pub fn new`, `pub fn new_system`, `pub fn policy`, `pub async fn verify_url(&self, raw_url: &str) -> Result<VerifiedUrlTarget, WebError>`)
-- `pub struct SsrfSafeReqwestResolver` (`pub fn new(guard: Arc<SsrfGuard>) -> Self`, `pub fn register_verified_target(&self, target: &VerifiedUrlTarget)`, implements `reqwest::dns::Resolve`)
+## src/skills/catalog.rs — статический реестр навыков и двухфазный поиск без утечки полных JSON-схем, статус: done
+- `pub trait SkillSemanticSearchAdapter: Send + Sync` (`fn rank_skills(&self, query: &str, candidate_ids: &[String]) -> Vec<(String, f32)>`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillCatalogSearchRequest { pub query: String, pub limit: usize, pub include_mutating: bool }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SkillCatalogSearchHit { pub id: String, pub version: String, pub summary: String, pub semantic_description: String, pub aliases: Vec<String>, pub intent_examples: Vec<String>, pub side_effect_class: SideEffectClass, pub approval_requirement: ApprovalRequirement, pub read_only: bool, pub score: u32 }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SelectedSkillSchema { pub id: String, pub version: String, pub parameters_json_schema: Value, pub result_json_schema: Value }`
+- `#[derive(Clone, Default)] pub struct SkillCatalog`
+  - `pub fn new() -> Self`
+  - `pub fn with_semantic_adapter(self, adapter: Arc<dyn SkillSemanticSearchAdapter>) -> Self`
+  - `pub fn register(&self, skill: Arc<dyn Skill>) -> Result<(), SkillError>`
+  - `pub fn register_unchecked(&self, skill: Arc<dyn Skill>)`
+  - `pub fn verify_descriptor_smoke_tests(skill: &dyn Skill) -> Result<(), SkillError>`
+  - `pub fn is_empty(&self) -> bool`
+  - `pub fn len(&self) -> usize`
+  - `pub fn get(&self, id_or_alias: &str) -> Option<Arc<dyn Skill>>`
+  - `pub fn get_version(&self, id_or_alias: &str, requested_version: Option<&str>) -> Result<Arc<dyn Skill>, SkillError>`
+  - `pub fn list_descriptors(&self) -> Vec<SkillDescriptor>`
+  - `pub fn search(&self, req: &SkillCatalogSearchRequest) -> Vec<SkillCatalogSearchHit>`
+  - `pub fn load_selected_schemas(&self, selected_ids: &[String]) -> Vec<SelectedSkillSchema>`
+  - `pub fn build_llm_tools_spec_for(&self, selected_ids: Option<&[String]>) -> Option<Vec<Value>>`
 
-## src/web/fetcher.rs — публичный HTTP-загрузчик страниц с семафорами, редиректами и лимитами, статус: done
-- `#[derive(Debug, Clone, PartialEq, Eq, Default)] pub struct ConditionalValidators { pub etag: Option<String>, pub last_modified: Option<String> }`
-- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct FetchedWebDocument { pub requested_url: String, pub final_url: String, pub status_code: u16, pub content_type: String, pub body_text: String, pub raw_byte_len: usize, pub content_hash: String, pub fetched_at: Timestamp, pub etag: Option<String>, pub last_modified: Option<String>, pub cache_control_max_age_secs: Option<u64>, pub redirect_count: usize }`
-- `#[derive(Debug, Clone, PartialEq, Eq)] pub enum FetchPageOutcome { Fetched(FetchedWebDocument), NotModified { final_url: String, fetched_at: Timestamp, etag: Option<String>, last_modified: Option<String>, cache_control_max_age_secs: Option<u64> }, BlockedByPolicy { url: String, reason: String }, RateLimited { url: String, retry_after_ms: Option<u64> }, Failed { url: String, status: SourceFetchStatus, reason: String } }`
-- `pub struct PublicWebFetcher`
-  - `pub fn new(config: FetcherConfig, ssrf_guard: Arc<SsrfGuard>) -> Result<Self, WebError>`
-  - `pub fn config(&self) -> &FetcherConfig`
-  - `pub fn ssrf_guard(&self) -> &Arc<SsrfGuard>`
-  - `pub async fn fetch_page(&self, raw_url: &str, validators: Option<&ConditionalValidators>, deadline: Instant, cancel: CancellationToken) -> Result<FetchPageOutcome, WebError>`
+## src/skills/builtin.rs — базовый каталог навыков v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search`, `jobs.list`, `telegram.notify_owner`), статус: done
+- `pub fn register_v1_builtin_catalog(catalog: &SkillCatalog, web_engine: Option<Arc<WebLookupEngine>>, wiki_engine: Option<Arc<WikiEngine>>, wiki_retriever: Option<Arc<WikiRetriever>>) -> Result<(), SkillError>`
+- `WebLookupSkillArgs`, `WebLookupSourceDto`, `WebLookupExcerptDto`, `WebLookupSkillResult`, `pub struct WebLookupSkill` (`pub fn new(engine: Arc<WebLookupEngine>) -> Self`, implements `Skill`)
+- `WikiSearchArgs`, `WikiSearchHitDto`, `WikiSearchResult`, `pub struct WikiSearchSkill` (`pub fn new(retriever: Arc<WikiRetriever>) -> Self`, implements `Skill`)
+- `WikiReadArgs`, `WikiReadSectionDto`, `WikiReadResult`, `pub struct WikiReadSkill` (`pub fn new(wiki: Arc<WikiEngine>) -> Self`, implements `Skill`)
+- `SkillsSearchArgs`, `SkillsSearchResult`, `pub struct SkillsSearchSkill` (`pub fn new(catalog: SkillCatalog) -> Self`, implements `Skill`)
+- `JobsListArgs`, `JobsListResult`, `pub struct JobsListPlaceholderSkill` (`pub fn new() -> Self`, implements `Skill`)
+- `TelegramNotifyOwnerArgs`, `TelegramNotifyOwnerResult`, `pub struct TelegramNotifyOwnerPlaceholderSkill` (`pub fn new() -> Self`, implements `Skill`)
 
-## src/web/cache.rs — 4-уровневый кэш поиска, HTTP-документов, текста и доказательств, статус: done
-- `pub const SEARCH_CACHE_PARSER_VERSION: u32 = 1; pub const HTTP_DOC_CACHE_VERSION: u32 = 1; pub const EXTRACTOR_PARSER_VERSION: u32 = 1; pub const EVIDENCE_SELECTOR_VERSION: u32 = 1;`
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum CacheFreshnessClass { Volatile, Standard, ImmutableOrReference }`
-- `#[derive(Debug, Clone, PartialEq, Eq)] pub enum CacheLookupState<T> { Fresh(T), Stale { value: T, validators: ConditionalValidators, fetched_at: Timestamp }, Miss }`
-- `pub struct WebCacheStore`
-  - `pub fn new(config: WebCacheConfig) -> Self`
-  - `pub fn config(&self) -> &WebCacheConfig`
-  - `pub fn get_search_hits(&self, query: &str, language: &str, freshness: FreshnessRequirement, now: Timestamp) -> Option<Vec<RawSearchHit>>`
-  - `pub fn put_search_hits(&self, query: &str, language: &str, freshness: FreshnessRequirement, hits: Vec<RawSearchHit>, now: Timestamp)`
-  - `pub fn get_http_document(&self, raw_url: &str, freshness_req: FreshnessRequirement, now: Timestamp) -> CacheLookupState<FetchedWebDocument>`
-  - `pub fn put_http_document(&self, doc: FetchedWebDocument, freshness_class: CacheFreshnessClass, now: Timestamp)`
-  - `pub fn refresh_http_document_timestamp(&self, raw_url: &str, refreshed_at: Timestamp, new_max_age_secs: Option<u64>) -> Option<FetchedWebDocument>`
-  - `pub fn get_extracted_page(&self, content_hash: &str) -> Option<ExtractedWebPage>`
-  - `pub fn put_extracted_page(&self, page: ExtractedWebPage)`
-  - `pub fn get_selected_evidence(&self, content_hash: &str, aspect: &str) -> Option<Vec<EvidenceItem>>`
-  - `pub fn put_selected_evidence(&self, content_hash: &str, aspect: &str, items: Vec<EvidenceItem>)`
-- `pub fn canonicalize_cache_url(raw_url: &str) -> String`
+## src/skills/executor.rs — 10-шаговый исполнитель вызовов инструментов `SkillExecutor`, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct CompletedToolCall { pub call_id: String, pub tool_id: String, pub requested_version: Option<String>, pub raw_arguments_json: String }`
+  - `pub fn from_assembled(call: &AssembledToolCall) -> Self`
+  - `pub fn canonical_args_sha256(&self) -> String`
+- `#[derive(Clone)] pub struct SkillExecutor`
+  - `pub fn new(catalog: SkillCatalog, policy: SecurityPolicy, storage: StorageDb, ui_tx: broadcast::Sender<UiEvent>) -> Self`
+  - `pub fn catalog(&self) -> &SkillCatalog`
+  - `pub fn policy(&self) -> &SecurityPolicy`
+  - `pub async fn execute_tool_call(&self, ctx: &mut RequestContext, identity: &IdentityContext, call: &CompletedToolCall) -> Result<SkillExecutionResult, SkillError>`
 
-## src/web/extractor.rs — детерминированный HTML-экстрактор и отбор пассажей, статус: done
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ExtractedPassage { pub heading_path: Vec<String>, pub paragraph_index: usize, pub char_range: (usize, usize), pub text: String, pub normalized_hash: String, pub contains_suspicious_injection: bool }`
-- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ExtractedWebPage { pub final_url: String, pub content_hash: String, pub parser_version: u32, pub title: Option<String>, pub headings: Vec<String>, pub passages: Vec<ExtractedPassage>, pub clean_full_text: String, pub suspicious_injection_detected: bool }`
-- `#[derive(Clone)] pub struct HtmlExtractor`
-  - `pub fn new(max_html_bytes: usize, max_passages_per_page: usize) -> Self`
-  - `pub fn extract_deterministic(&self, final_url: &str, content_hash: &str, raw_html_or_text: &str, content_type: &str) -> Result<ExtractedWebPage, WebError>`
-  - `pub async fn extract_on_cpu_pool(&self, cpu_pool: &CpuPool, final_url: String, content_hash: String, raw_html_or_text: String, content_type: String) -> Result<ExtractedWebPage, WebError>`
-  - `pub fn select_relevant_evidence(&self, source_id: &WebSourceId, page: &ExtractedWebPage, aspects: &[String], max_excerpts_per_source: usize) -> Vec<EvidenceItem>`
-- `pub fn detect_prompt_injection_pattern(text: &str) -> bool`
-
-## src/web/privacy.rs, src/web/profiles.rs, src/web/provider.rs — статус: done (BraveProvider — planned)
+## src/skills/gate.rs — временный `PassThroughGate` демо-профиля (test double до 5B), статус: partial (5B planned)
+- `pub enum GateMode { LowRiskConversational, FactualWithSourcesOrCitations, CodeOrStructuredText }`
+- `pub struct PassThroughGate` (`pub fn new_demo_profile() -> Self`, `pub fn filter_segment(&self, request: RequestId, generation: GenerationId, sequence: u32, raw_text: &str, explicit_mode: Option<GateMode>) -> Option<ResponseSegment>`)
 
 ## Тесты и бенчмарки
-- `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs`, `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs`, `tests/stage3_retrieval_and_budget_tests.rs`, `tests/stage4a_web_lookup_snippet_tests.rs`, `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs` — done.
+- `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs`, `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs`, `tests/stage3_retrieval_and_budget_tests.rs`, `tests/stage4a_web_lookup_snippet_tests.rs`, `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`, `tests/stage5a_skills_catalog_and_executor_tests.rs` — done.
 - `benches/wiki_retrieval_bench.rs` — done.
 
 ## Планируемые файлы
-- Этап 5A / 5B: `src/skills/*` (реестр навыков, JSON Schema валидация, `web.lookup` как навык, полный gate/verifier и подтверждения).
-- Далее: `src/voice/*`, `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `src/jobs/*`, `src/storage/backup.rs`.
-- Вне v1: почта, соцсети, другие мессенджеры.
+- Этап 7A / 7B / 8 / 9 / 10: `src/voice/*` (аудиозахват, VAD, KWS `OwwWake` + `AsrTextWake`, потоковый и финальный STT, TTS Piper, анти-эхо и barge-in).
+- Этап 6 / 6.5A / 6.5B: `src/adapters/telegram.rs`, `src/adapters/web_ui.rs`, `overlay/src-tauri/*`.
+- Этап 5B: полные `ResponseGate`, `ClaimVerifier`, `ApprovalManager` и мутирующий жизненный цикл операций.
+- Этап 11 / 12: `src/jobs/*`, `src/storage/backup.rs`.
