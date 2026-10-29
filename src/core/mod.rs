@@ -32,7 +32,7 @@ use crate::core::shutdown::{
 };
 use crate::error::CoreError;
 use crate::llm::scheduler::LlmScheduler;
-use crate::security::approvals::ApprovalDecision;
+use crate::security::approvals::{ApprovalChannelSource, ApprovalDecision, ApprovalManager};
 use crate::security::identity::IdentityContext;
 use crate::security::policy::SecurityPolicy;
 use crate::skills::gate::PassThroughGate;
@@ -67,6 +67,7 @@ struct CoreSharedState {
     scheduler: Arc<LlmScheduler>,
     storage: StorageDb,
     orchestrator: Orchestrator,
+    approval_manager: ApprovalManager,
     cpu_pool: CpuPool,
     entity_locks: EntityLockManager,
     resource_governor: ResourceGovernor,
@@ -100,6 +101,7 @@ impl CoreHandle {
 
         let policy = SecurityPolicy::stage1_read_only();
         let gate = PassThroughGate::new_demo_profile();
+        let approval_manager = ApprovalManager::default();
         let orchestrator = Orchestrator::new(
             scheduler.clone(),
             storage.clone(),
@@ -107,7 +109,8 @@ impl CoreHandle {
             gate,
             limits.clone(),
             ui_tx.clone(),
-        );
+        )
+        .with_approval_manager(approval_manager.clone());
 
         let queue = PrioritySchedulerQueue::from_limits(&limits);
         let inner = Arc::new(CoreSharedState {
@@ -121,6 +124,7 @@ impl CoreHandle {
             scheduler,
             storage,
             orchestrator,
+            approval_manager,
             cpu_pool,
             entity_locks: EntityLockManager::new(),
             resource_governor: ResourceGovernor::new(ResourceLimits::default()),
@@ -162,6 +166,10 @@ impl CoreHandle {
         self.inner.orchestrator.register_skill(skill);
     }
 
+    pub fn approval_manager(&self) -> &ApprovalManager {
+        &self.inner.approval_manager
+    }
+
     pub fn entity_locks(&self) -> &EntityLockManager {
         &self.inner.entity_locks
     }
@@ -188,6 +196,20 @@ impl CoreHandle {
     pub async fn submit_with_options(
         &self,
         msg: InboundMessage,
+        priority: Priority,
+        coalesce_key: Option<String>,
+        enable_thinking: Option<bool>,
+    ) -> Result<RequestHandle, CoreError> {
+        let identity = IdentityContext::owner_read_only(msg.user, msg.channel, msg.session);
+        self.submit_with_identity(msg, identity, priority, coalesce_key, enable_thinking)
+            .await
+    }
+
+    /// Отправка входящего сообщения с явно заданным `IdentityContext` (для сценариев с подтверждением мутаций).
+    pub async fn submit_with_identity(
+        &self,
+        msg: InboundMessage,
+        identity: IdentityContext,
         priority: Priority,
         coalesce_key: Option<String>,
         enable_thinking: Option<bool>,
@@ -220,13 +242,11 @@ impl CoreHandle {
         let req_id = ctx.request_id;
         let user_id = ctx.user_id;
         let channel = ctx.channel;
-        let session_id = ctx.session_id;
         let cancel_token = ctx.cancel_token.clone();
 
         ctx.transition_to(RequestState::Queued)?;
         let ctx_for_db = ctx.clone();
 
-        let identity = IdentityContext::owner_read_only(user_id, channel, Some(session_id));
         let (done_tx, done_rx) = oneshot::channel();
 
         let dispatched = DispatchedRequest {
@@ -236,8 +256,6 @@ impl CoreHandle {
             done_tx,
         };
 
-        // Если исполнитель сейчас свободен и очередь пуста — захватываем слот сразу (fast-path),
-        // иначе ставим запрос в приоритетную bounded-очередь ожидания.
         let immediate_permit: Option<OwnedSemaphorePermit> = {
             let mut q = self
                 .inner
@@ -298,7 +316,6 @@ impl CoreHandle {
             }
         }
 
-        // Регистрируем в active_requests до записи в БД, чтобы синхронный cancel() работал в любой момент
         {
             let mut active = self
                 .inner
@@ -317,7 +334,6 @@ impl CoreHandle {
             );
         }
 
-        // Сохраняем запись запроса в SQLite (короткая транзакция, ответ после COMMIT)
         if let Err(storage_err) = self
             .inner
             .storage
@@ -369,15 +385,34 @@ impl CoreHandle {
     }
 
     /// Неблокирующий управляющий вызов отмены (Ядро §6: `fn cancel(&self, CancelTarget)`).
-    /// Никогда не ждёт рабочей очереди: немедленно взводит `CancellationToken`, чистит очередь и уведомляет `LlmScheduler`.
     pub fn cancel(&self, target: CancelTarget) {
         Self::apply_cancel_immediately(&self.inner, target);
         let _ = self.inner.control_tx.try_send(target);
     }
 
-    /// Обработка решения о подтверждении (Ядро §6). До этапа 5B возвращает `CoreError::ApprovalsUnavailable`.
-    pub async fn decide_approval(&self, _decision: ApprovalDecision) -> Result<(), CoreError> {
-        Err(CoreError::ApprovalsUnavailable)
+    /// Обработка решения о подтверждении (Ядро §6 + Этап 5B).
+    /// Если `operation` не найдена среди ожидающих и не была ранее погашена — возвращает `CoreError::ApprovalsUnavailable`
+    /// (обратная совместимость с тестом `stage1b`), иначе проводит полную проверку одноразового `nonce`, `user_id` и `expires_at`.
+    pub async fn decide_approval(&self, decision: ApprovalDecision) -> Result<(), CoreError> {
+        self.decide_approval_with_source(decision, ApprovalChannelSource::WebOrOverlayButton)
+            .await
+    }
+
+    /// Обработка решения о подтверждении с явным указанием источника канала (кнопка, Telegram-callback или голос).
+    pub async fn decide_approval_with_source(
+        &self,
+        decision: ApprovalDecision,
+        source: ApprovalChannelSource,
+    ) -> Result<(), CoreError> {
+        match self.inner.approval_manager.decide_with_source(decision, source) {
+            Ok(_payload) => Ok(()),
+            Err(CoreError::ResourceRejected(msg))
+                if msg.starts_with("pending approval not found for operation") =>
+            {
+                Err(CoreError::ApprovalsUnavailable)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Подписка на события `UiEvent` (Ядро §6: с потерями `Lagged` у медленного подписчика без блокировки ядра).
@@ -387,12 +422,10 @@ impl CoreHandle {
 
     /// Последовательный graceful shutdown по пункту 11 `1.md`.
     pub async fn shutdown(&self) -> Result<ShutdownReport, CoreError> {
-        // 1. Прекратить admission новых запросов
         self.inner
             .accepting_submissions
             .store(false, Ordering::SeqCst);
 
-        // 2. Отменить необязательный фон (Speculative и Background) в очереди и среди активных
         let mut cancelled_bg = 0usize;
         {
             let active = self
@@ -411,7 +444,6 @@ impl CoreHandle {
             }
         }
 
-        // Извлекаем и отменяем оставшиеся элементы в очереди
         let mut drained_items = Vec::new();
         {
             let mut q = self
@@ -431,11 +463,9 @@ impl CoreHandle {
             Self::complete_evicted_queued_item(self.inner.clone(), item);
         }
 
-        // 3. Остановить публикацию новых ответов
         self.inner.publishing_enabled.store(false, Ordering::SeqCst);
         self.inner.queue_notify.notify_waiters();
 
-        // Даём коротким активным задачам завершиться или отменяем их при закрытии
         {
             let active_tokens: Vec<CancellationToken> = self
                 .inner
@@ -467,18 +497,15 @@ impl CoreHandle {
             }
         }
 
-        // 4–5. Завершить/зафиксировать начатые короткие транзакции и пометить незавершённые операции в БД
         let (marked_requests, marked_operations) =
             mark_incomplete_records_on_shutdown(&self.inner.storage).await?;
 
-        // 6. Закрыть SQLite writer
         self.inner
             .storage
             .shutdown()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        // 7. Завершить только процессы, которыми приложение действительно владеет (НЕ убивая внешний llama-server)
         let terminated_owned_processes = self.inner.owned_children.terminate_all_owned();
 
         Ok(ShutdownReport {
@@ -500,7 +527,6 @@ impl CoreHandle {
     }
 
     fn apply_cancel_immediately(state: &Arc<CoreSharedState>, target: CancelTarget) {
-        // 1. Взводим CancellationToken у всех подходящих элементов в active_requests
         {
             let active = state
                 .active_requests
@@ -524,7 +550,6 @@ impl CoreHandle {
             }
         }
 
-        // 2. Передаём отмену в LlmScheduler
         state.scheduler.cancel(target);
         state.queue_notify.notify_waiters();
     }

@@ -1,19 +1,18 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 5A (SkillDescriptor, базовый каталог v1 и 10-шаговый SkillExecutor)
-Сделано в Этапе 5A:
-- `src/skills/types.rs`: полный паспорт `SkillDescriptor` (п. 1 `5.md`) с `validate_contract()`, встроенными `test_cases`, `SideEffectClass`, `ApprovalRequirement`, `SkillResultLimits` и структурированным результатом `SkillExecutionResult` (п. 6 `5.md`).
-- `src/skills/catalog.rs`: статический реестр `SkillCatalog` (без `dlopen`) с проверкой контрактов и smoke-тестов при регистрации, двухфазным поиском по описаниям/алиасам/намерениям (+ опциональный `SkillSemanticSearchAdapter`) без утечки полных JSON-схем в карточки поиска и подгрузкой схем (`load_selected_schemas`) только после отбора.
-- `src/skills/builtin.rs`: 6 навыков базового каталога v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search` + дескрипторы `jobs.list` и `telegram.notify_owner`) со схемами на базе `schemars` и защитой от обхода путей и инъекций.
-- `src/skills/executor.rs` и `src/core/orchestrator.rs`: 10-шаговый `SkillExecutor` (JSON Schema + семантика + `resolve_targets` + `SecurityPolicy` + блокировка `ApprovalRequired` до 5B + таймаут + запись `SkillExecutionResult` в SQLite) и интеграционные тесты `tests/stage5a_skills_catalog_and_executor_tests.rs`.
+# HANDOFF после Этапа 5B (Operation Lifecycle, Approvals, ClaimVerifier, PublicationGate, Tool Loop Limits)
+Сделано в Этапе 5B:
+- `src/skills/lifecycle.rs` и `src/storage/repositories.rs`: автомат `OperationLifecycleState` (`Draft → Resolved → AwaitingApproval → Approved → Executing → Succeeded/Failed/Partial/UnknownOutcome` + `Rejected`, `Expired`, `CancelledBeforeExecution`) и защита инварианта N4 (отмена ответа после `Succeeded` никогда не переписывает операцию в `Failed`/`Cancelled`).
+- `src/security/approvals.rs`, `src/skills/executor.rs`, `src/core/mod.rs`: `ApprovalPayload`, `ApprovalPreview`, `ApprovalManager` и `CoreHandle::decide_approval` с каноническим JSON SHA-256, одноразовым `nonce`, TTL, запретом голосового подтверждения для high-impact/внешних отправок и повторной проверкой целей/аргументов/ревизии/diff/policy после `Approve` (инварианты N8, N9, N10).
+- `src/skills/verifier.rs` и `src/skills/gate.rs`: детерминированный `ClaimVerifier` и `PublicationGate` с `ResponsePolicy` (`LowRiskConversationalStreaming`, `EvidenceGatedFactual`, `ActionResultAfterObserved`, `HighImpactAfterVerification`), блокирующие озвучку непроверенных/оспариваемых утверждений и ложных отчётов об успехе (инварианты N11, N12, N13).
+- `src/core/orchestrator.rs` и `tests/stage5b_approvals_verifier_gate_and_limits_tests.rs`: лимиты `tool loop` с возвратом понятного `[PartialResult: ...]` при исчерпании бюджета вывода и все 9 обязательных тестовых сценариев Этапа 5.
 Не сделано (предмет следующих частей):
-- Голосовой конвейер (Части 7A, 7B, 8, 9 по маршруту §11 Ядра).
-- Исполнение `jobs.list` и транспорт `telegram.notify_owner` (Этап 6), а также полная верификация `ClaimVerifier`, финальный `PublicationGate` и интерактивные подтверждения `ApprovalManager` (Часть 5B).
-Ветка/тег: `stage-5a` → `main` / `done-5a`.
+- Голосовой конвейер (Части 7A, 7B, 8, 9, 10), адаптер Telegram и реальная отправка `telegram.notify_owner` (Этап 6), Web UI / Overlay (6.5A, 6.5B), планировщик задач (Этап 11).
+Ветка/тег: `stage-5b` → `main` / `done-5b`.
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
 Ловушки:
-- `skills.search` на этапе поиска возвращает только компактные `SkillCatalogSearchHit`; полные JSON-схемы запрашиваются явно через `load_schemas_for` / `load_selected_schemas`.
-- В `wiki.read` идентификатор `page_id_or_slug` принимает только логический UUID или `slug` (любые пути ФС, слэши и `..` отклоняются на шаге 5 `check_semantic_constraints`).
-Первый шаг следующей части (Этап 7A по §11 Ядра):
-- Прочитать `Ядро.md`, задание Этапа 7 (`7.md`), `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план Части 7A без кода.
+- Голосовое подтверждение (`ApprovalChannelSource::VoiceConfirmation`) разрешено только для обратимых низкорисковых операций в той же `VoiceSessionId`; внешние отправки, удаление и `AlwaysHighImpact` требуют кнопки сайта/оверлея или Telegram-callback.
+- Любое изменение `resolved_targets`, `canonical_args`, `expected_resource_revision` или `diff_preview` между показом карточки и стартом отклоняется в `verify_post_approval_integrity` и требует нового подтверждения.
+Первый шаг следующей части (по выбору владельца по графу зависимостей §11 Ядра — 7A, 6, 6.5A или 11):
+- Прочитать `Ядро.md`, задание выбранного этапа, `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план без кода.

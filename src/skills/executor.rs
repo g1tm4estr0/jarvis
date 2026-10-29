@@ -6,14 +6,19 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::core::events::UiEvent;
-use crate::core::request::{OperationOutcome, RequestContext, RequestState};
+use crate::core::request::{OperationId, OperationOutcome, RequestContext, RequestState};
 use crate::error::CoreError;
 use crate::llm::protocol::AssembledToolCall;
+use crate::security::approvals::{
+    canonicalize_json_str, canonicalize_json_value, sha256_hex, ApprovalManager, ApprovalPayload,
+    ApprovalVote, PostApprovalCheckInput,
+};
 use crate::security::identity::IdentityContext;
 use crate::security::policy::{
     ApprovalRequired, Capability, Denied, PolicyDecision, SecurityPolicy,
 };
 use crate::skills::catalog::SkillCatalog;
+use crate::skills::lifecycle::{OperationLifecycleState, OperationLifecycleTracker};
 use crate::skills::types::{
     truncate_utf8_bytes, validate_value_against_schema, ApprovalRequirement, ResolvedTarget,
     SkillContext, SkillDescriptor, SkillError, SkillExecutionResult,
@@ -21,7 +26,7 @@ use crate::skills::types::{
 use crate::storage::db::StorageDb;
 use crate::storage::repositories::{
     append_operation_event_tx, complete_operation_tx, insert_approval_tx, insert_operation_tx,
-    update_request_state_tx, ApprovalRecord,
+    update_approval_status_tx, update_request_state_tx, ApprovalRecord,
 };
 
 /// Завершённый вызов инструмента, собранный из потока LLM (шаг 1 конвейера `SkillExecutor`, п. 3 `5.md`).
@@ -57,20 +62,23 @@ impl CompletedToolCall {
     }
 
     pub fn canonical_args_sha256(&self) -> String {
-        SecurityPolicy::compute_args_sha256(&self.raw_arguments_json)
+        let canonical = canonicalize_json_str(&self.raw_arguments_json);
+        sha256_hex(canonical.as_bytes())
     }
 }
 
-/// Типизированный исполнитель навыков со строгим 10-шаговым конвейером (п. 3 и п. 6 `5.md`).
+/// Типизированный исполнитель навыков со строгим 10-шаговым конвейером (п. 3–6 `5.md`).
 #[derive(Clone)]
 pub struct SkillExecutor {
     catalog: SkillCatalog,
     policy: SecurityPolicy,
     storage: StorageDb,
     ui_tx: broadcast::Sender<UiEvent>,
+    approval_manager: Option<ApprovalManager>,
 }
 
 impl SkillExecutor {
+    /// Конструктор этапа 5A (без `ApprovalManager` блокирует `ApprovalRequired` как `ApprovalBlockedUntil5B`).
     pub fn new(
         catalog: SkillCatalog,
         policy: SecurityPolicy,
@@ -82,7 +90,18 @@ impl SkillExecutor {
             policy,
             storage,
             ui_tx,
+            approval_manager: None,
         }
+    }
+
+    /// Конструктор этапа 5B с подключённым `ApprovalManager` для интерактивных подтверждений владельца.
+    pub fn with_approval_manager(mut self, approval_manager: ApprovalManager) -> Self {
+        self.approval_manager = Some(approval_manager);
+        self
+    }
+
+    pub fn approval_manager(&self) -> Option<&ApprovalManager> {
+        self.approval_manager.as_ref()
     }
 
     pub fn catalog(&self) -> &SkillCatalog {
@@ -97,18 +116,9 @@ impl SkillExecutor {
         let _ = self.ui_tx.send(ev);
     }
 
-    /// Выполняет 10-шаговый конвейер п. 3 `5.md`:
-    /// 1) Собрать завершённый tool call (`call`).
-    /// 2) Проверить `tool name` и `version` в `SkillCatalog`.
-    /// 3) Разобрать сырой JSON аргументов.
-    /// 4) Проверить JSON Schema аргументов (`parameters_json_schema`).
-    /// 5) Проверить доменные семантические ограничения (`check_semantic_constraints`).
-    /// 6) Разрешить точные цели (`resolve_targets`).
-    /// 7) Проверить `capabilities` через `SecurityPolicy`.
-    /// 8) Определить статус `approval`: в 5A исполняются только `Allow`; `Denied` отклоняется;
-    ///    `ApprovalRequired` блокируется до 5B с явной ошибкой.
-    /// 9) Исполнить навык под индивидуальным таймаутом и токеном отмены (без открытой транзакции SQLite — инвариант N8).
-    /// 10) Проверить схему результата, записать исход в SQLite и вернуть `SkillExecutionResult` (п. 6 `5.md`).
+    /// Выполняет 10-шаговый конвейер п. 3–6 `5.md` с полным жизненным циклом `OperationLifecycleTracker`:
+    /// `Draft -> Resolved -> AwaitingApproval -> Approved -> Executing -> Succeeded/Failed/Partial/UnknownOutcome`
+    /// (+ терминальные `Rejected`, `Expired`, `CancelledBeforeExecution`).
     pub async fn execute_tool_call(
         &self,
         ctx: &mut RequestContext,
@@ -171,9 +181,8 @@ impl SkillExecutor {
             });
         }
 
-        let canonical_args = serde_json::to_string(&validated_args)
-            .unwrap_or_else(|_| call.raw_arguments_json.clone());
-        let args_hash = SecurityPolicy::compute_args_sha256(&canonical_args);
+        let canonical_args = canonicalize_json_value(&validated_args);
+        let args_hash = sha256_hex(canonical_args.as_bytes());
         let targets_summary = format_targets_summary(&desc, &resolved_targets);
 
         let decision = self.evaluate_all_capabilities(
@@ -192,6 +201,12 @@ impl SkillExecutor {
         let args_for_db = canonical_args.clone();
         let hash_for_db = args_hash.clone();
 
+        let mut lifecycle = OperationLifecycleTracker::new_draft(op_id, desc.id.clone());
+        let _ = lifecycle.transition(
+            OperationLifecycleState::Resolved,
+            format!("targets resolved: {targets_summary}"),
+        );
+
         self.storage
             .execute_write(move |tx| {
                 insert_operation_tx(
@@ -203,7 +218,8 @@ impl SkillExecutor {
                     &args_for_db,
                     &hash_for_db,
                     requires_approval,
-                )
+                )?;
+                append_operation_event_tx(tx, op_id, "lifecycle:resolved", &args_for_db)
             })
             .await
             .map_err(|e| SkillError::ExecutionFailed {
@@ -211,24 +227,32 @@ impl SkillExecutor {
                 reason: format!("storage error on operation insert: {e}"),
             })?;
 
+        if ctx.cancel_token.is_cancelled() {
+            let term_state = lifecycle.apply_cancellation(desc.idempotency.is_idempotent);
+            self.persist_lifecycle_terminal(
+                op_id,
+                term_state,
+                json!({ "reason": "cancelled_before_execution" }).to_string(),
+            )
+            .await;
+            return Err(SkillError::CancelledBeforeExecution { tool_id: desc.id });
+        }
+
         match decision {
             PolicyDecision::Denied(denied) => {
+                let _ = lifecycle.transition(
+                    OperationLifecycleState::Rejected,
+                    format!("policy denied: {}", denied.reason),
+                );
                 let details = json!({
+                    "lifecycle": lifecycle.state.as_str(),
                     "denied_reason": denied.reason,
                     "capability": format!("{:?}", denied.capability),
                     "targets": resolved_targets,
                 })
                 .to_string();
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        complete_operation_tx(tx, op_id, OperationOutcome::Failed, &details, None)
-                    })
+                self.persist_lifecycle_terminal(op_id, lifecycle.state, details)
                     .await;
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome: OperationOutcome::Failed,
-                });
                 return Err(SkillError::PolicyDenied {
                     tool_id: desc.id,
                     capability: denied.capability,
@@ -236,6 +260,10 @@ impl SkillExecutor {
                 });
             }
             PolicyDecision::ApprovalRequired(req_info) => {
+                let _ = lifecycle.transition(
+                    OperationLifecycleState::AwaitingApproval,
+                    "awaiting owner approval",
+                );
                 if ctx.state.can_transition_to(RequestState::AwaitingApproval) {
                     let _ = ctx.transition_to(RequestState::AwaitingApproval);
                     let next_state = ctx.state;
@@ -251,51 +279,303 @@ impl SkillExecutor {
                     });
                 }
 
-                let summary = format!(
-                    "{} ({})",
-                    req_info.target_summary, req_info.effect_summary
+                // Если ApprovalManager не подключён (режим 5A) — сохраняем совместимость с тестами 5A
+                let Some(approval_mgr) = &self.approval_manager else {
+                    let summary = format!(
+                        "{} ({})",
+                        req_info.target_summary, req_info.effect_summary
+                    );
+                    let now_str = jiff::Timestamp::now().to_string();
+                    let approval_rec = ApprovalRecord {
+                        operation_id: op_id.to_string(),
+                        user_id: user_id.to_string(),
+                        nonce: Uuid::now_v7().to_string(),
+                        summary: summary.clone(),
+                        args_hash: req_info.arguments_hash_sha256.clone(),
+                        status: "blocked_until_stage_5b".to_string(),
+                        expires_at: now_str.clone(),
+                        decided_at: None,
+                        created_at: now_str,
+                    };
+                    let _ = self
+                        .storage
+                        .execute_write(move |tx| {
+                            insert_approval_tx(tx, &approval_rec)?;
+                            complete_operation_tx(
+                                tx,
+                                op_id,
+                                OperationOutcome::Failed,
+                                "{\"reason\":\"approvals_unavailable_until_stage_5b\"}",
+                                None,
+                            )
+                        })
+                        .await;
+                    self.emit_ui(UiEvent::ApprovalRequested {
+                        operation: op_id,
+                        summary: summary.clone(),
+                    });
+                    self.emit_ui(UiEvent::OperationResult {
+                        operation: op_id,
+                        outcome: OperationOutcome::Failed,
+                    });
+                    return Err(SkillError::ApprovalBlockedUntil5B {
+                        tool_id: desc.id,
+                        capability: req_info.capability,
+                        summary,
+                    });
+                };
+
+                // Полный поток подтверждения Части 5B (п. 5 `5.md`, инварианты N8, N9, N10)
+                let preview = skill.build_approval_preview(&validated_args, &resolved_targets);
+                let expected_rev = skill.expected_resource_revision(&validated_args);
+                let content_hashes = skill.content_attachment_hashes(&validated_args);
+                let is_reversible = skill.is_reversible_low_risk();
+                let nonce = Uuid::now_v7();
+                let now_ts = jiff::Timestamp::now();
+                let ttl = if is_reversible {
+                    approval_mgr.voice_ttl()
+                } else {
+                    approval_mgr.default_ttl()
+                };
+                let expires_at = now_ts
+                    .checked_add(jiff::Span::new().seconds(ttl.as_secs() as i64))
+                    .unwrap_or(now_ts);
+
+                let payload = ApprovalPayload::new(
+                    user_id,
+                    op_id,
+                    desc.id.clone(),
+                    desc.version.clone(),
+                    req_info.capability,
+                    desc.side_effect_class,
+                    desc.approval_requirement,
+                    is_reversible,
+                    resolved_targets.clone(),
+                    &validated_args,
+                    expected_rev,
+                    content_hashes,
+                    preview.clone(),
+                    None,
+                    expires_at,
+                    nonce,
                 );
-                let now_str = jiff::Timestamp::now().to_string();
+
+                let human_summary = format!(
+                    "{} [hash={}]",
+                    preview.format_human_summary(&desc.id, &desc.version),
+                    &payload.exact_operation_hash[..12]
+                );
+
                 let approval_rec = ApprovalRecord {
                     operation_id: op_id.to_string(),
                     user_id: user_id.to_string(),
-                    nonce: Uuid::now_v7().to_string(),
-                    summary: summary.clone(),
-                    args_hash: req_info.arguments_hash_sha256.clone(),
-                    status: "blocked_until_stage_5b".to_string(),
-                    expires_at: now_str.clone(),
+                    nonce: nonce.to_string(),
+                    summary: human_summary.clone(),
+                    args_hash: payload.exact_operation_hash.clone(),
+                    status: "pending".to_string(),
+                    expires_at: expires_at.to_string(),
                     decided_at: None,
-                    created_at: now_str,
+                    created_at: now_ts.to_string(),
                 };
+
+                self.storage
+                    .execute_write(move |tx| {
+                        insert_approval_tx(tx, &approval_rec)?;
+                        append_operation_event_tx(
+                            tx,
+                            op_id,
+                            "lifecycle:awaiting_approval",
+                            &approval_rec.summary,
+                        )
+                    })
+                    .await
+                    .map_err(|e| SkillError::ExecutionFailed {
+                        tool_id: desc.id.clone(),
+                        reason: format!("failed to persist pending approval: {e}"),
+                    })?;
+
+                let rx = approval_mgr.register_pending(payload.clone());
+                self.emit_ui(UiEvent::ApprovalRequested {
+                    operation: op_id,
+                    summary: human_summary,
+                });
+
+                // Ожидание решения владельца БЕЗ транзакции SQLite (N8) и БЕЗ LLM permit (N9)
+                let wait_res = tokio::select! {
+                    _ = ctx.cancel_token.cancelled() => {
+                        let _ = approval_mgr.remove_pending(op_id);
+                        Err(SkillError::CancelledBeforeExecution { tool_id: desc.id.clone() })
+                    }
+                    _ = tokio::time::sleep(ttl) => {
+                        let _ = approval_mgr.remove_pending(op_id);
+                        Err(SkillError::ApprovalExpired {
+                            tool_id: desc.id.clone(),
+                            operation_id: op_id,
+                        })
+                    }
+                    decision_res = rx => {
+                        match decision_res {
+                            Ok(d) => Ok(d),
+                            Err(_) => Err(SkillError::ApprovalExpired {
+                                tool_id: desc.id.clone(),
+                                operation_id: op_id,
+                            }),
+                        }
+                    }
+                };
+
+                let owner_decision = match wait_res {
+                    Err(err) => {
+                        let (next_lc, db_status) = match &err {
+                            SkillError::CancelledBeforeExecution { .. } => (
+                                OperationLifecycleState::CancelledBeforeExecution,
+                                "cancelled_before_execution",
+                            ),
+                            _ => (OperationLifecycleState::Expired, "expired"),
+                        };
+                        let _ = lifecycle.transition(next_lc, db_status);
+                        let now_s = jiff::Timestamp::now().to_string();
+                        let status_owned = db_status.to_string();
+                        let _ = self
+                            .storage
+                            .execute_write(move |tx| {
+                                update_approval_status_tx(
+                                    tx,
+                                    op_id,
+                                    &status_owned,
+                                    Some(&now_s),
+                                )
+                            })
+                            .await;
+                        self.persist_lifecycle_terminal(
+                            op_id,
+                            lifecycle.state,
+                            json!({ "approval_status": db_status }).to_string(),
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    Ok(d) => d,
+                };
+
+                let decided_str = owner_decision.decided_at.to_string();
+                if owner_decision.vote == ApprovalVote::Reject {
+                    let _ = lifecycle.transition(
+                        OperationLifecycleState::Rejected,
+                        "owner explicitly rejected operation",
+                    );
+                    let _ = self
+                        .storage
+                        .execute_write(move |tx| {
+                            update_approval_status_tx(tx, op_id, "rejected", Some(&decided_str))
+                        })
+                        .await;
+                    self.persist_lifecycle_terminal(
+                        op_id,
+                        lifecycle.state,
+                        json!({ "approval_vote": "reject" }).to_string(),
+                    )
+                    .await;
+                    return Err(SkillError::ApprovalRejected {
+                        tool_id: desc.id,
+                        operation_id: op_id,
+                    });
+                }
+
+                let _ = lifecycle.transition(
+                    OperationLifecycleState::Approved,
+                    "owner approved operation",
+                );
                 let _ = self
                     .storage
                     .execute_write(move |tx| {
-                        insert_approval_tx(tx, &approval_rec)?;
-                        complete_operation_tx(
-                            tx,
-                            op_id,
-                            OperationOutcome::Failed,
-                            "{\"reason\":\"approvals_unavailable_until_stage_5b\"}",
-                            None,
-                        )
+                        update_approval_status_tx(tx, op_id, "approved", Some(&decided_str))?;
+                        append_operation_event_tx(tx, op_id, "lifecycle:approved", &decided_str)
                     })
                     .await;
-                self.emit_ui(UiEvent::ApprovalRequested {
-                    operation: op_id,
-                    summary: summary.clone(),
-                });
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome: OperationOutcome::Failed,
-                });
-                return Err(SkillError::ApprovalBlockedUntil5B {
-                    tool_id: desc.id,
-                    capability: req_info.capability,
-                    summary,
-                });
+
+                // Шаг 8b (п. 5 `5.md`, N10): повторно разрешаем цели, ревизию, хеши контента/diff и проверяем policy
+                let current_targets = skill.resolve_targets(&validated_args).map_err(|e| {
+                    SkillError::TargetResolutionFailed {
+                        tool_id: desc.id.clone(),
+                        reason: e,
+                    }
+                })?;
+                let current_preview =
+                    skill.build_approval_preview(&validated_args, &current_targets);
+                let current_rev = skill.expected_resource_revision(&validated_args);
+                let current_hashes = skill.content_attachment_hashes(&validated_args);
+
+                let post_check = PostApprovalCheckInput {
+                    current_targets,
+                    current_validated_args: validated_args.clone(),
+                    current_resource_revision: current_rev,
+                    current_content_hashes: current_hashes,
+                    current_preview,
+                };
+
+                if let Err(integrity_err) = approval_mgr.verify_post_approval_integrity(
+                    &payload,
+                    &post_check,
+                    identity,
+                    &self.policy,
+                ) {
+                    let reason_str = integrity_err.to_string();
+                    let _ = lifecycle.transition(
+                        OperationLifecycleState::Rejected,
+                        format!("post-approval check failed: {reason_str}"),
+                    );
+                    self.persist_lifecycle_terminal(
+                        op_id,
+                        lifecycle.state,
+                        json!({ "post_approval_error": reason_str }).to_string(),
+                    )
+                    .await;
+                    return Err(SkillError::ApprovalStateChanged {
+                        tool_id: desc.id,
+                        operation_id: op_id,
+                        reason: reason_str,
+                    });
+                }
+
+                // Возвращаем состояние запроса в WaitingForTool перед стартом исполнения
+                if ctx.state.can_transition_to(RequestState::WaitingForTool) {
+                    let _ = ctx.transition_to(RequestState::WaitingForTool);
+                    let next_state = ctx.state;
+                    let _ = self
+                        .storage
+                        .execute_write(move |tx| {
+                            update_request_state_tx(tx, req_id, next_state, None, None, None)
+                        })
+                        .await;
+                    self.emit_ui(UiEvent::RequestState {
+                        request: req_id,
+                        state: next_state,
+                    });
+                }
             }
             PolicyDecision::Allow => {}
         }
+
+        if ctx.cancel_token.is_cancelled() {
+            let term = lifecycle.apply_cancellation(desc.idempotency.is_idempotent);
+            self.persist_lifecycle_terminal(
+                op_id,
+                term,
+                json!({ "reason": "cancelled_before_execution" }).to_string(),
+            )
+            .await;
+            return Err(SkillError::CancelledBeforeExecution { tool_id: desc.id });
+        }
+
+        // Переход в Executing (п. 4 `5.md`)
+        let _ = lifecycle.transition(OperationLifecycleState::Executing, "skill execution started");
+        let _ = self
+            .storage
+            .execute_write(move |tx| {
+                append_operation_event_tx(tx, op_id, "lifecycle:executing", "{}")
+            })
+            .await;
 
         let skill_ctx = SkillContext {
             request_id: ctx.request_id,
@@ -311,26 +591,20 @@ impl SkillExecutor {
 
         let output = match exec_res {
             Err(_elapsed) => {
-                let outcome = if desc.idempotency.is_idempotent {
-                    OperationOutcome::Failed
+                let lc_target = if desc.idempotency.is_idempotent {
+                    OperationLifecycleState::Failed
                 } else {
-                    OperationOutcome::UnknownOutcome
+                    OperationLifecycleState::UnknownOutcome
                 };
+                let _ = lifecycle.transition(lc_target, "execution timed out");
                 let details = json!({
+                    "lifecycle": lifecycle.state.as_str(),
                     "error": "timeout",
                     "timeout_ms": desc.timeout_ms
                 })
                 .to_string();
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        complete_operation_tx(tx, op_id, outcome, &details, None)
-                    })
+                self.persist_lifecycle_terminal(op_id, lifecycle.state, details)
                     .await;
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome,
-                });
                 return Err(SkillError::Timeout {
                     tool_id: desc.id,
                     timeout_ms: desc.timeout_ms,
@@ -339,45 +613,37 @@ impl SkillExecutor {
             Ok(Err(core_err)) => {
                 let err_msg = core_err.to_string();
                 if err_msg.contains("skill_unavailable:") {
-                    let details = json!({ "unavailable": err_msg }).to_string();
-                    let _ = self
-                        .storage
-                        .execute_write(move |tx| {
-                            complete_operation_tx(
-                                tx,
-                                op_id,
-                                OperationOutcome::Failed,
-                                &details,
-                                None,
-                            )
-                        })
+                    let _ = lifecycle.transition(OperationLifecycleState::Failed, &err_msg);
+                    let details = json!({
+                        "lifecycle": lifecycle.state.as_str(),
+                        "unavailable": err_msg
+                    })
+                    .to_string();
+                    self.persist_lifecycle_terminal(op_id, lifecycle.state, details)
                         .await;
-                    self.emit_ui(UiEvent::OperationResult {
-                        operation: op_id,
-                        outcome: OperationOutcome::Failed,
-                    });
                     return Err(SkillError::SkillUnavailable {
                         tool_id: desc.id,
                         reason: err_msg,
                     });
                 }
 
-                let outcome = if matches!(core_err, CoreError::Cancelled) {
-                    OperationOutcome::UnknownOutcome
+                let lc_target = if matches!(core_err, CoreError::Cancelled) {
+                    if desc.idempotency.is_idempotent {
+                        OperationLifecycleState::Failed
+                    } else {
+                        OperationLifecycleState::UnknownOutcome
+                    }
                 } else {
-                    OperationOutcome::Failed
+                    OperationLifecycleState::Failed
                 };
-                let details = json!({ "error": err_msg }).to_string();
-                let _ = self
-                    .storage
-                    .execute_write(move |tx| {
-                        complete_operation_tx(tx, op_id, outcome, &details, None)
-                    })
+                let _ = lifecycle.transition(lc_target, &err_msg);
+                let details = json!({
+                    "lifecycle": lifecycle.state.as_str(),
+                    "error": err_msg
+                })
+                .to_string();
+                self.persist_lifecycle_terminal(op_id, lifecycle.state, details)
                     .await;
-                self.emit_ui(UiEvent::OperationResult {
-                    operation: op_id,
-                    outcome,
-                });
 
                 if matches!(core_err, CoreError::Cancelled) {
                     return Err(SkillError::Cancelled { tool_id: desc.id });
@@ -398,17 +664,14 @@ impl SkillExecutor {
         if let Err(res_schema_err) =
             validate_value_against_schema(&desc.result_json_schema, &structured_output)
         {
-            let details = json!({ "result_schema_error": res_schema_err }).to_string();
-            let _ = self
-                .storage
-                .execute_write(move |tx| {
-                    complete_operation_tx(tx, op_id, OperationOutcome::Failed, &details, None)
-                })
+            let _ = lifecycle.transition(OperationLifecycleState::Failed, &res_schema_err);
+            let details = json!({
+                "lifecycle": lifecycle.state.as_str(),
+                "result_schema_error": res_schema_err
+            })
+            .to_string();
+            self.persist_lifecycle_terminal(op_id, lifecycle.state, details)
                 .await;
-            self.emit_ui(UiEvent::OperationResult {
-                operation: op_id,
-                outcome: OperationOutcome::Failed,
-            });
             return Err(SkillError::ResultSchemaValidationFailed {
                 tool_id: desc.id,
                 reason: res_schema_err,
@@ -428,6 +691,14 @@ impl SkillExecutor {
             truncate_utf8_bytes(&output.safe_summary, 240)
         };
 
+        let lc_final = match output.outcome {
+            OperationOutcome::Succeeded => OperationLifecycleState::Succeeded,
+            OperationOutcome::Partial => OperationLifecycleState::Partial,
+            OperationOutcome::Failed => OperationLifecycleState::Failed,
+            OperationOutcome::UnknownOutcome => OperationLifecycleState::UnknownOutcome,
+        };
+        let _ = lifecycle.transition(lc_final, "skill returned outcome");
+
         let result = SkillExecutionResult {
             operation_id: op_id,
             tool_id: desc.id.clone(),
@@ -443,6 +714,7 @@ impl SkillExecutor {
         };
 
         let details = json!({
+            "lifecycle": lifecycle.state.as_str(),
             "tool_id": result.tool_id,
             "tool_version": result.tool_version,
             "outcome": format!("{:?}", result.outcome),
@@ -473,6 +745,29 @@ impl SkillExecutor {
         });
 
         Ok(result)
+    }
+
+    async fn persist_lifecycle_terminal(
+        &self,
+        op_id: OperationId,
+        lc_state: OperationLifecycleState,
+        details: String,
+    ) {
+        let outcome = lc_state
+            .to_operation_outcome()
+            .unwrap_or(OperationOutcome::Failed);
+        let lc_event = format!("lifecycle:{}", lc_state.as_str());
+        let _ = self
+            .storage
+            .execute_write(move |tx| {
+                append_operation_event_tx(tx, op_id, &lc_event, &details)?;
+                complete_operation_tx(tx, op_id, outcome, &details, None)
+            })
+            .await;
+        self.emit_ui(UiEvent::OperationResult {
+            operation: op_id,
+            outcome,
+        });
     }
 
     fn evaluate_all_capabilities(
