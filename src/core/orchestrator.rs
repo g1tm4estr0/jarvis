@@ -15,16 +15,18 @@ use crate::llm::protocol::{
     AssembledToolCall, GenerationOptions, LlmEvent, LlmMessage, LlmRequest, MessageRole,
 };
 use crate::llm::scheduler::LlmScheduler;
+use crate::security::approvals::ApprovalManager;
 use crate::security::identity::IdentityContext;
 use crate::security::policy::SecurityPolicy;
 use crate::skills::catalog::SkillCatalog;
 use crate::skills::executor::{CompletedToolCall, SkillExecutor};
 use crate::skills::gate::PassThroughGate;
 use crate::skills::types::{Skill, SkillError};
+use crate::skills::verifier::VerificationContext;
 use crate::storage::db::StorageDb;
 use crate::storage::repositories::update_request_state_tx;
 
-/// Оркестратор жизненного цикла запроса и цикла вызовов инструментов (п. 10 `1.md` + Этап 5A).
+/// Оркестратор жизненного цикла запроса и цикла вызовов инструментов (п. 10 `1.md` + Этап 5A/5B).
 #[derive(Clone)]
 pub struct Orchestrator {
     scheduler: Arc<LlmScheduler>,
@@ -63,6 +65,12 @@ impl Orchestrator {
         }
     }
 
+    /// Подключает `ApprovalManager` этапа 5B к исполнителю навыков `SkillExecutor`.
+    pub fn with_approval_manager(mut self, approval_manager: ApprovalManager) -> Self {
+        self.executor = self.executor.with_approval_manager(approval_manager);
+        self
+    }
+
     pub fn catalog(&self) -> &SkillCatalog {
         &self.catalog
     }
@@ -84,6 +92,7 @@ impl Orchestrator {
     fn build_tools_spec(&self) -> Option<Vec<Value>> {
         self.catalog.build_llm_tools_spec_for(None)
     }
+
     fn emit_ui(&self, ev: UiEvent) {
         let _ = self.ui_tx.send(ev);
     }
@@ -125,7 +134,7 @@ impl Orchestrator {
     }
 
     /// Выполняет полный цикл обработки `RequestContext`:
-    /// подготовка -> LLM -> сбор полного tool call -> валидация -> policy -> исполнение -> наблюдение результата.
+    /// подготовка -> LLM -> сбор полного tool call -> валидация -> policy -> approval -> исполнение -> верификация -> публикация.
     pub async fn run_request(
         &self,
         mut ctx: RequestContext,
@@ -185,6 +194,8 @@ impl Orchestrator {
         let mut conversation: Vec<LlmMessage> = vec![LlmMessage::user(user_text)];
         let tools_spec = self.build_tools_spec();
         let mut failed_args_counts: HashMap<(String, String), u32> = HashMap::new();
+        let mut verification_ctx = VerificationContext::default();
+        let mut cumulative_tool_output_bytes: usize = 0;
         let mut sequence_counter: u32 = 0;
 
         loop {
@@ -245,7 +256,7 @@ impl Orchestrator {
 
             ctx.check_deadline_and_cancel()?;
 
-            // 3. Если модель не запросила tool call — верификация и публикация ответа через gate
+            // 3. Если модель не запросила tool call — верификация (ClaimVerifier) и публикация через PublicationGate
             if assembled_calls.is_empty() {
                 self.persist_state(ctx, RequestState::Verifying, None, None)
                     .await?;
@@ -254,27 +265,35 @@ impl Orchestrator {
                 self.persist_state(ctx, RequestState::Responding, None, None)
                     .await?;
 
+                let mut published_text = String::new();
                 for delta in buffered_deltas {
                     // Инвариант N5: перед каждой публикацией проверяем, что запрос не отменён и не истёк.
                     ctx.check_deadline_and_cancel()?;
-                    if let Some(seg) = self.gate.filter_segment(
+                    if let Some(seg) = self.gate.filter_segment_verified(
                         ctx.request_id,
                         generation_id,
                         sequence_counter,
                         &delta,
                         None,
+                        &verification_ctx,
                     ) {
                         sequence_counter = sequence_counter.saturating_add(1);
+                        published_text.push_str(&seg.text);
                         self.emit_ui(UiEvent::ResponseSegment(seg));
                     }
                 }
 
-                self.persist_state(ctx, RequestState::Completed, Some(&step_text), None)
+                let final_out = if published_text.is_empty() {
+                    step_text
+                } else {
+                    published_text
+                };
+                self.persist_state(ctx, RequestState::Completed, Some(&final_out), None)
                     .await?;
-                return Ok(step_text);
+                return Ok(final_out);
             }
 
-            // 4. Сбор полного tool call завершён в Finished -> проверяем лимит шагов tool loop
+            // 4. Сбор полного tool call завершён -> проверяем лимит шагов и суммарного вывода (п. 9 `5.md`)
             if ctx.tool_budget.steps_used >= ctx.tool_budget.max_steps {
                 return Err(CoreError::ResourceRejected(format!(
                     "tool loop exceeded max_steps ({})",
@@ -283,9 +302,6 @@ impl Orchestrator {
             }
             ctx.tool_budget.steps_used = ctx.tool_budget.steps_used.saturating_add(1);
 
-            // Переводим состояние в WaitingForTool перед обработкой вызовов инструментов,
-            // чтобы на следующей итерации цикла переход WaitingForTool -> WaitingForLlm был валиден
-            // даже если инструмент вернул ошибку валидации аргументов.
             self.persist_state(ctx, RequestState::WaitingForTool, None, None)
                 .await?;
 
@@ -296,8 +312,50 @@ impl Orchestrator {
             for call in assembled_calls {
                 ctx.check_deadline_and_cancel()?;
                 let tool_observation = self
-                    .process_single_tool_call(ctx, identity, &call, &mut failed_args_counts)
+                    .process_single_tool_call(
+                        ctx,
+                        identity,
+                        &call,
+                        &mut failed_args_counts,
+                        &mut verification_ctx,
+                    )
                     .await?;
+
+                // Лимит суммарного объёма вывода всех инструментов за запрос (п. 9 `5.md`)
+                let total_output_limit = ctx.tool_budget.max_tool_result_bytes.saturating_mul(2);
+                cumulative_tool_output_bytes =
+                    cumulative_tool_output_bytes.saturating_add(tool_observation.len());
+
+                if cumulative_tool_output_bytes > total_output_limit {
+                    // Возвращаем понятный partial result при исчерпании суммарного бюджета вывода (п. 9 `5.md`)
+                    let partial_summary = Self::build_partial_budget_summary(
+                        &verification_ctx,
+                        cumulative_tool_output_bytes,
+                        total_output_limit,
+                    );
+                    self.persist_state(ctx, RequestState::Verifying, None, None)
+                        .await?;
+                    self.persist_state(ctx, RequestState::Responding, None, None)
+                        .await?;
+                    if let Some(seg) = self.gate.filter_segment_verified(
+                        ctx.request_id,
+                        generation_id,
+                        sequence_counter,
+                        &partial_summary,
+                        None,
+                        &verification_ctx,
+                    ) {
+                        self.emit_ui(UiEvent::ResponseSegment(seg));
+                    }
+                    self.persist_state(
+                        ctx,
+                        RequestState::Completed,
+                        Some(&partial_summary),
+                        None,
+                    )
+                    .await?;
+                    return Ok(partial_summary);
+                }
 
                 conversation.push(LlmMessage {
                     role: MessageRole::Tool,
@@ -309,12 +367,29 @@ impl Orchestrator {
         }
     }
 
+    fn build_partial_budget_summary(
+        verification_ctx: &VerificationContext,
+        used_bytes: usize,
+        limit_bytes: usize,
+    ) -> String {
+        let summaries: Vec<String> = verification_ctx
+            .executed_operations
+            .iter()
+            .map(|op| format!("{}: {}", op.tool_id, op.safe_summary))
+            .collect();
+        format!(
+            "[PartialResult: исчерпан суммарный лимит вывода инструментов ({used_bytes}/{limit_bytes} байт)]. Собранные данные: {}",
+            summaries.join("; ")
+        )
+    }
+
     async fn process_single_tool_call(
         &self,
         ctx: &mut RequestContext,
         identity: &IdentityContext,
         call: &AssembledToolCall,
         failed_args_counts: &mut HashMap<(String, String), u32>,
+        verification_ctx: &mut VerificationContext,
     ) -> Result<String, CoreError> {
         let completed_call = CompletedToolCall::from_assembled(call);
         let args_hash = completed_call.canonical_args_sha256();
@@ -325,90 +400,118 @@ impl Orchestrator {
             .await
         {
             Ok(exec_result) => {
-                // Для простых диагностических навыков без внешних утверждений (например, local_status_echo)
-                // сохраняем компактный текстовый возврат, а для структурированных навыков — JSON наблюдения.
-                if let Some(plain_str) = exec_result
+                let obs = if let Some(plain_str) = exec_result
                     .structured_output
                     .get("content")
                     .and_then(Value::as_str)
-                    .filter(|_| !exec_result.contains_external_claims && exec_result.evidence.is_empty())
+                    .filter(|_| {
+                        !exec_result.contains_external_claims && exec_result.evidence.is_empty()
+                    })
                 {
-                    Ok(crate::skills::types::truncate_utf8_bytes(
+                    crate::skills::types::truncate_utf8_bytes(
                         plain_str,
                         ctx.tool_budget.max_tool_result_bytes,
-                    ))
+                    )
                 } else {
-                    Ok(exec_result.to_llm_observation_json(ctx.tool_budget.max_tool_result_bytes))
+                    exec_result.to_llm_observation_json(ctx.tool_budget.max_tool_result_bytes)
+                };
+                verification_ctx.record_skill_result(exec_result);
+                Ok(obs)
+            }
+            Err(skill_err) => {
+                verification_ctx
+                    .record_rejected_or_unverified_args(completed_call.raw_arguments_json.clone());
+                match skill_err {
+                    SkillError::UnknownTool { ref tool_id }
+                    | SkillError::VersionMismatch { ref tool_id, .. } => {
+                        let count = failed_args_counts
+                            .entry((tool_id.clone(), args_hash))
+                            .and_modify(|c| *c += 1)
+                            .or_insert(1);
+                        if *count >= ctx.tool_budget.max_identical_failed_args {
+                            return Err(CoreError::ResourceRejected(format!(
+                                "repeated unknown or mismatched tool '{}' {} times",
+                                tool_id, count
+                            )));
+                        }
+                        Ok(format!("error: {skill_err}"))
+                    }
+                    SkillError::InvalidJson {
+                        ref tool_id,
+                        ref reason,
+                    }
+                    | SkillError::SchemaValidationFailed {
+                        ref tool_id,
+                        ref reason,
+                    }
+                    | SkillError::SemanticConstraintViolation {
+                        ref tool_id,
+                        ref reason,
+                    }
+                    | SkillError::TargetResolutionFailed {
+                        ref tool_id,
+                        ref reason,
+                    } => {
+                        let count = failed_args_counts
+                            .entry((tool_id.clone(), args_hash))
+                            .and_modify(|c| *c += 1)
+                            .or_insert(1);
+                        if *count >= ctx.tool_budget.max_identical_failed_args {
+                            return Err(CoreError::ResourceRejected(format!(
+                                "tool '{}' failed validation {} times with identical arguments: {}",
+                                tool_id, count, reason
+                            )));
+                        }
+                        Ok(format!("validation_error: {reason}"))
+                    }
+                    SkillError::SkillUnavailable { reason, .. } => {
+                        Ok(format!("unavailable_error: {reason}"))
+                    }
+                    SkillError::PolicyDenied {
+                        tool_id, reason, ..
+                    } => Err(CoreError::ResourceRejected(format!(
+                        "policy denied tool '{}': {}",
+                        tool_id, reason
+                    ))),
+                    SkillError::ApprovalBlockedUntil5B { .. } => {
+                        Err(CoreError::ApprovalsUnavailable)
+                    }
+                    SkillError::ApprovalRejected {
+                        tool_id,
+                        operation_id,
+                    } => Err(CoreError::ResourceRejected(format!(
+                        "owner rejected approval for tool '{tool_id}' (operation {operation_id})"
+                    ))),
+                    SkillError::ApprovalExpired {
+                        tool_id,
+                        operation_id,
+                    } => Err(CoreError::ResourceRejected(format!(
+                        "approval expired for tool '{tool_id}' (operation {operation_id})"
+                    ))),
+                    SkillError::ApprovalStateChanged {
+                        tool_id,
+                        operation_id,
+                        reason,
+                    } => Err(CoreError::ResourceRejected(format!(
+                        "post-approval state changed for tool '{tool_id}' (operation {operation_id}): {reason}"
+                    ))),
+                    SkillError::CancelledBeforeExecution { .. }
+                    | SkillError::Cancelled { .. } => Err(CoreError::Cancelled),
+                    SkillError::Timeout {
+                        tool_id,
+                        timeout_ms,
+                    } => Err(CoreError::ResourceRejected(format!(
+                        "tool '{tool_id}' timed out after {timeout_ms} ms"
+                    ))),
+                    SkillError::ResultSchemaValidationFailed { tool_id, reason }
+                    | SkillError::ExecutionFailed { tool_id, reason }
+                    | SkillError::InvalidDescriptor { tool_id, reason } => {
+                        Err(CoreError::ResourceRejected(format!(
+                            "tool '{tool_id}' execution error: {reason}"
+                        )))
+                    }
                 }
             }
-            Err(skill_err) => match skill_err {
-                SkillError::UnknownTool { ref tool_id }
-                | SkillError::VersionMismatch { ref tool_id, .. } => {
-                    let count = failed_args_counts
-                        .entry((tool_id.clone(), args_hash))
-                        .and_modify(|c| *c += 1)
-                        .or_insert(1);
-                    if *count >= ctx.tool_budget.max_identical_failed_args {
-                        return Err(CoreError::ResourceRejected(format!(
-                            "repeated unknown or mismatched tool '{}' {} times",
-                            tool_id, count
-                        )));
-                    }
-                    Ok(format!("error: {skill_err}"))
-                }
-                SkillError::InvalidJson {
-                    ref tool_id,
-                    ref reason,
-                }
-                | SkillError::SchemaValidationFailed {
-                    ref tool_id,
-                    ref reason,
-                }
-                | SkillError::SemanticConstraintViolation {
-                    ref tool_id,
-                    ref reason,
-                }
-                | SkillError::TargetResolutionFailed {
-                    ref tool_id,
-                    ref reason,
-                } => {
-                    let count = failed_args_counts
-                        .entry((tool_id.clone(), args_hash))
-                        .and_modify(|c| *c += 1)
-                        .or_insert(1);
-                    if *count >= ctx.tool_budget.max_identical_failed_args {
-                        return Err(CoreError::ResourceRejected(format!(
-                            "tool '{}' failed validation {} times with identical arguments: {}",
-                            tool_id, count, reason
-                        )));
-                    }
-                    Ok(format!("validation_error: {reason}"))
-                }
-                SkillError::SkillUnavailable { reason, .. } => {
-                    Ok(format!("unavailable_error: {reason}"))
-                }
-                SkillError::PolicyDenied {
-                    tool_id, reason, ..
-                } => Err(CoreError::ResourceRejected(format!(
-                    "policy denied tool '{}': {}",
-                    tool_id, reason
-                ))),
-                SkillError::ApprovalBlockedUntil5B { .. } => Err(CoreError::ApprovalsUnavailable),
-                SkillError::Cancelled { .. } => Err(CoreError::Cancelled),
-                SkillError::Timeout {
-                    tool_id,
-                    timeout_ms,
-                } => Err(CoreError::ResourceRejected(format!(
-                    "tool '{tool_id}' timed out after {timeout_ms} ms"
-                ))),
-                SkillError::ResultSchemaValidationFailed { tool_id, reason }
-                | SkillError::ExecutionFailed { tool_id, reason }
-                | SkillError::InvalidDescriptor { tool_id, reason } => {
-                    Err(CoreError::ResourceRejected(format!(
-                        "tool '{tool_id}' execution error: {reason}"
-                    )))
-                }
-            },
         }
     }
 }

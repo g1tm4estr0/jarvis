@@ -1,7 +1,7 @@
 <!-- docs/IMPLEMENTATION_STATUS.md -->
 # Статус реализации Jarvis (IMPLEMENTATION_STATUS)
 
-Обновлено: Этап 5A (`done-5a`).
+Обновлено: Этап 5B (`done-5b`).
 
 ## Готовность этапов (порядок §11 Ядра)
 
@@ -16,9 +16,10 @@
 | **4A** | `done` | Пункты 1–4 и 9 этапа 4 в сниппет-режиме: контракт `LookupRequest` (независимость `LookupDepth` и `AnswerForm`), трейт `SearchProvider`, `SearxngProvider` (отдельный доверенный клиент, обработка connection refused, `403`, `429` + `Retry-After`, `5xx`, `unresponsive_engines`), `DuckDuckGoHtmlProvider` (`experimental`, выключен по умолчанию, `≤ 1 req/s`), `OutboundPrivacyGuard` (блокировка секретов, локальных путей ФС и приватных данных Wiki + безопасный аудит), планировщик профилей `Fast`/`Standard`/`Research` (2-й раунд по пробелам), `EvidencePacket` без выдуманных полей, конвертация в `EvidenceBlock` и тесты `stage4a_web_lookup_snippet_tests`. |
 | **4B** | `done` | Пункты 5–8 и 10 этапа 4: `SsrfPolicy` + `SsrfGuard` + `SsrfSafeReqwestResolver`, `PublicWebFetcher`, 4-уровневый кэш `WebCacheStore`, детерминированный `HtmlExtractor` на `scraper` (`DocumentSection`, очистка boilerplate, маркировка prompt injection), проверка ID цитат (`verify_citation_id`), экспорт `WebSourceSnapshotCandidate` для Wiki и тесты `stage4b_web_fetcher_ssrf_cache_extractor_tests`. |
 | **5A** | `done` | Пункты 1–3 и 6 этапа 5: полный паспорт `SkillDescriptor` с `schemars`/`jsonschema` и самопроверкой `test_cases`, статический реестр `SkillCatalog` с двухфазным поиском (компактные карточки без схем → `load_selected_schemas`), базовый каталог v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search` + дескрипторы `jobs.list` и `telegram.notify_owner`), 10-шаговый `SkillExecutor`, структурированный `SkillExecutionResult` и тесты `stage5a_skills_catalog_and_executor_tests`. |
-| **7A..12B** | `planned` | Голосовой конвейер (7A, 7B, 8, 9, 10), Telegram (6), Web UI / Overlay (6.5A, 6.5B), полная верификация/подтверждения (5B), планировщик задач (11), релизная стабилизация (12A, 12B). |
+| **5B** | `done` | Пункты 4, 5, 7, 8, 9 этапа 5: конечный автомат `OperationLifecycleState` с защитой инварианта N4 (сохранение `Succeeded` при поздней отмене), `ApprovalPayload` + `ApprovalPreview` + `ApprovalManager` (одноразовый `nonce`, TTL, запрет голосового подтверждения для high-impact/внешней отправки, повторная проверка целей/diff/ревизии/policy после `Approve`), детерминированный `ClaimVerifier`, финальный `PublicationGate` с `ResponsePolicy`, лимиты `tool loop` с возвратом `PartialResult` и тесты `stage5b_approvals_verifier_gate_and_limits_tests`. |
+| **7A..12B** | `planned` | Голосовой конвейер (7A, 7B, 8, 9, 10), Telegram (6), Web UI / Overlay (6.5A, 6.5B), планировщик задач (11), релизная стабилизация (12A, 12B). |
 
-## Что реально работает после Этапа 5A
-- Типизированный реестр `SkillCatalog` и все 6 дескрипторов базового каталога v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search`, `jobs.list`, `telegram.notify_owner`) с генерацией JSON Schema из Rust-типов (`schemars`) и проверкой встроенных тестовых векторов при регистрации.
-- Двухфазный отбор навыков (`skills.search`): поиск по алиасам, описаниям, примерам намерений и опциональному семантическому адаптеру без засорения контекста полными JSON-схемами; полные схемы подгружаются только для выбранных навыков.
-- 10-шаговый `SkillExecutor`: проверка имени и версии инструмента, валидация входной и выходной JSON-схемы (`jsonschema`), доменные семантические ограничения (защита от path traversal и подмены параметров), разрешение точных целей, проверка `SecurityPolicy` (блокировка `ApprovalRequired` до 5B и отказ `Denied`), исполнение read-only навыков (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search`) под таймаутом и запись полного `SkillExecutionResult` в SQLite.
+## Что реально работает после Этапа 5B
+- Полный жизненный цикл операций (`Draft → Resolved → AwaitingApproval → Approved → Executing → Succeeded/Failed/Partial/UnknownOutcome` + `Rejected`, `Expired`, `CancelledBeforeExecution`) с гарантией инварианта N4 в памяти и SQLite.
+- Точные одноразовые подтверждения (`ApprovalPayload`, `ApprovalPreview`, `ApprovalManager`) с SHA-256 от канонического JSON, защитой от replay `nonce`, проверкой `expires_at`, запретом голосового подтверждения для high-impact/внешних операций и повторной проверкой `verify_post_approval_integrity` после `Approve` (инвариант N10).
+- Детерминированный `ClaimVerifier` и `PublicationGate` (`ResponsePolicy` → `SpeechPolicy` / `VerificationState`), проверяющие источники, точные даты/ревизии, отсутствие `Superseded` фактов, `disclosure policy` и реальный статус операций до эмиссии `ResponseSegment` (инварианты N11, N12, N13).

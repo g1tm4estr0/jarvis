@@ -1,5 +1,5 @@
 // src/skills/types.rs
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -13,6 +13,7 @@ use crate::core::request::{
     GenerationId, OperationId, OperationOutcome, RequestId, SessionId, UserId,
 };
 use crate::error::CoreError;
+use crate::security::approvals::ApprovalPreview;
 use crate::security::policy::Capability;
 
 /// Ось верификации утверждений (Ядро §6; Supported назначается только кодом по проверенному основанию).
@@ -398,7 +399,7 @@ impl SkillExecutionOutput {
     }
 }
 
-/// Ошибки уровня каталога и исполнителя навыков (п. 1–3, 6 `5.md`).
+/// Ошибки уровня каталога и исполнителя навыков (п. 1–9 `5.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum SkillError {
     #[error("invalid descriptor for skill '{tool_id}': {reason}")]
@@ -433,6 +434,24 @@ pub enum SkillError {
         capability: Capability,
         summary: String,
     },
+    #[error("owner rejected approval for skill '{tool_id}' (operation {operation_id})")]
+    ApprovalRejected {
+        tool_id: String,
+        operation_id: OperationId,
+    },
+    #[error("owner approval expired for skill '{tool_id}' (operation {operation_id})")]
+    ApprovalExpired {
+        tool_id: String,
+        operation_id: OperationId,
+    },
+    #[error("post-approval state changed for skill '{tool_id}' (operation {operation_id}): {reason}")]
+    ApprovalStateChanged {
+        tool_id: String,
+        operation_id: OperationId,
+        reason: String,
+    },
+    #[error("skill '{tool_id}' cancelled before execution started")]
+    CancelledBeforeExecution { tool_id: String },
     #[error("skill '{tool_id}' is registered in catalog but unavailable in current stage: {reason}")]
     SkillUnavailable { tool_id: String, reason: String },
     #[error("skill '{tool_id}' timed out after {timeout_ms} ms")]
@@ -492,7 +511,7 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     format!("{}...[truncated]", &input[..end])
 }
 
-/// Трейт навыка (Ядро §6 + Этап 5A п. 1–3).
+/// Трейт навыка (Ядро §6 + Этап 5A/5B п. 1–6).
 pub trait Skill: Send + Sync {
     fn descriptor(&self) -> &SkillDescriptor;
 
@@ -514,6 +533,84 @@ pub trait Skill: Send + Sync {
             identifier: self.descriptor().id.clone(),
             summary: self.descriptor().description.clone(),
         }])
+    }
+
+    /// Строит человекочитаемый предпросмотр операции для карточки подтверждения (п. 5 `5.md`).
+    fn build_approval_preview(
+        &self,
+        validated_args: &Value,
+        resolved_targets: &[ResolvedTarget],
+    ) -> ApprovalPreview {
+        let recipient = validated_args
+            .get("recipient")
+            .or_else(|| validated_args.get("chat_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                resolved_targets
+                    .iter()
+                    .find(|t| t.kind.contains("recipient") || t.kind.contains("telegram"))
+                    .map(|t| t.identifier.clone())
+            });
+        let target_path = validated_args
+            .get("path")
+            .or_else(|| validated_args.get("target_path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let diff_preview = validated_args
+            .get("diff")
+            .or_else(|| validated_args.get("message"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, 240));
+        let scheduled_time = validated_args
+            .get("scheduled_time")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let timezone = validated_args
+            .get("timezone")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let targets_str = resolved_targets
+            .iter()
+            .map(|t| format!("{}:{}", t.kind, t.identifier))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        ApprovalPreview {
+            recipient,
+            target_path,
+            diff_preview,
+            scheduled_time,
+            timezone,
+            effect_summary: format!("{} [{}]", self.descriptor().description, targets_str),
+        }
+    }
+
+    /// Возвращает текущую ревизию целевого ресурса для привязки подтверждения (п. 5 `5.md`).
+    fn expected_resource_revision(&self, validated_args: &Value) -> Option<String> {
+        validated_args
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// Возвращает хеши содержимого/вложений для привязки подтверждения (п. 5 `5.md`).
+    fn content_attachment_hashes(&self, validated_args: &Value) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for key in ["message", "content", "diff", "body"] {
+            if let Some(val_str) = validated_args.get(key).and_then(Value::as_str) {
+                map.insert(
+                    key.to_string(),
+                    crate::security::approvals::sha256_hex(val_str.as_bytes()),
+                );
+            }
+        }
+        map
+    }
+
+    /// Является ли операция низкорисковой и обратимой (допускающей голосовое подтверждение в той же сессии).
+    fn is_reversible_low_risk(&self) -> bool {
+        self.descriptor().read_only
     }
 
     fn execute<'a>(

@@ -319,6 +319,32 @@ pub fn complete_operation_tx(
     details_json: &str,
     expected_revision: Option<i64>,
 ) -> Result<i64, StorageError> {
+    // Инвариант N4 (п. 4 `5.md`): если операция уже зафиксирована как Succeeded,
+    // поздняя отмена ответа не может переписать её исход на Failed/Cancelled.
+    let existing_outcome: Option<String> = tx
+        .query_row(
+            "SELECT outcome FROM operations WHERE operation_id = ?1",
+            [operation_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    if existing_outcome.as_deref() == Some("succeeded") && outcome != OperationOutcome::Succeeded {
+        append_operation_event_tx(
+            tx,
+            operation_id,
+            "ignored_post_commit_overwrite",
+            details_json,
+        )?;
+        let current_rev: i64 = tx.query_row(
+            "SELECT revision FROM operations WHERE operation_id = ?1",
+            [operation_id.to_string()],
+            |r| r.get(0),
+        )?;
+        return Ok(current_rev);
+    }
+
     let now_str = jiff::Timestamp::now().to_string();
     let rows = if let Some(exp_rev) = expected_revision {
         tx.execute(
@@ -439,6 +465,50 @@ pub fn insert_approval_tx(
         ],
     )?;
     Ok(())
+}
+
+pub fn update_approval_status_tx(
+    tx: &mut Transaction<'_>,
+    operation_id: OperationId,
+    status: &str,
+    decided_at: Option<&str>,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE approvals
+         SET status = ?2,
+             decided_at = COALESCE(?3, decided_at)
+         WHERE operation_id = ?1",
+        params![operation_id.to_string(), status, decided_at],
+    )?;
+    Ok(())
+}
+
+pub fn get_approval_by_operation_id(
+    conn: &Connection,
+    operation_id: OperationId,
+) -> Result<Option<ApprovalRecord>, StorageError> {
+    conn.query_row(
+        "SELECT operation_id, user_id, nonce, summary, args_hash, status,
+                expires_at, decided_at, created_at
+         FROM approvals
+         WHERE operation_id = ?1",
+        [operation_id.to_string()],
+        |r| {
+            Ok(ApprovalRecord {
+                operation_id: r.get(0)?,
+                user_id: r.get(1)?,
+                nonce: r.get(2)?,
+                summary: r.get(3)?,
+                args_hash: r.get(4)?,
+                status: r.get(5)?,
+                expires_at: r.get(6)?,
+                decided_at: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StorageError::from)
 }
 
 pub fn upsert_durable_job_stub_tx(
