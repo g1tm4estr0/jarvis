@@ -1,18 +1,19 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 5B (Operation Lifecycle, Approvals, ClaimVerifier, PublicationGate, Tool Loop Limits)
-Сделано в Этапе 5B:
-- `src/skills/lifecycle.rs` и `src/storage/repositories.rs`: автомат `OperationLifecycleState` (`Draft → Resolved → AwaitingApproval → Approved → Executing → Succeeded/Failed/Partial/UnknownOutcome` + `Rejected`, `Expired`, `CancelledBeforeExecution`) и защита инварианта N4 (отмена ответа после `Succeeded` никогда не переписывает операцию в `Failed`/`Cancelled`).
-- `src/security/approvals.rs`, `src/skills/executor.rs`, `src/core/mod.rs`: `ApprovalPayload`, `ApprovalPreview`, `ApprovalManager` и `CoreHandle::decide_approval` с каноническим JSON SHA-256, одноразовым `nonce`, TTL, запретом голосового подтверждения для high-impact/внешних отправок и повторной проверкой целей/аргументов/ревизии/diff/policy после `Approve` (инварианты N8, N9, N10).
-- `src/skills/verifier.rs` и `src/skills/gate.rs`: детерминированный `ClaimVerifier` и `PublicationGate` с `ResponsePolicy` (`LowRiskConversationalStreaming`, `EvidenceGatedFactual`, `ActionResultAfterObserved`, `HighImpactAfterVerification`), блокирующие озвучку непроверенных/оспариваемых утверждений и ложных отчётов об успехе (инварианты N11, N12, N13).
-- `src/core/orchestrator.rs` и `tests/stage5b_approvals_verifier_gate_and_limits_tests.rs`: лимиты `tool loop` с возвратом понятного `[PartialResult: ...]` при исчерпании бюджета вывода и все 9 обязательных тестовых сценариев Этапа 5.
+# HANDOFF после Этапа 6 (Telegram Adapter & Autonomous Jobs Scheduler)
+Сделано в Этапе 6:
+- `migrations/0004_jobs_and_telegram.sql`: таблицы `adapter_checkpoints`, `jobs`, `job_runs`, `job_deliveries` и `telegram_approval_callbacks`.
+- `src/adapters/telegram/*`: авторизация строго по числовым `allowed_user_ids` и `allowed_chat_ids` в `Private`-чатах (`@username` никогда не используется для авторизации); дедупликация `update_id` через устойчивый checkpoint в `adapter_checkpoints`; sliding rate limiter; команды `/stop` (`CancelTarget::CurrentInteractive`), `/status`, `/jobs`; явный `/resume` между каналами; HTML-экранирование и chunking (`<= 4096` символов); непрозрачные одноразовые server-side inline-кнопки подтверждения `cb_a:<uuid>` / `cb_r:<uuid>` с TTL и защитой от двойного клика; исполнение `telegram.notify_owner`.
+- `src/jobs/*`: автономный планировщик `JobScheduler` без участия Qwen (`ADR-0003`); детерминированный `RecurrenceSpec` (`Once`, `EveryInterval`, `Daily`, `Weekly`) на `jiff`; разрешение DST gap и DST fold; `ClockJumpDetector` при выходе ПК из сна/гибернации; `MisfirePolicy` со схлопыванием пачки пропущенных слотов; транзакционный захват lease без удержания writer-транзакции при доставке (инвариант N8); перевод прерванных внешних действий в `UnknownOutcome` без слепого повтора (инвариант N11); дедупликация доставок в `job_deliveries` по `(job_id, scheduled_for_utc, channel)`.
+- `tests/stage6_telegram_and_jobs_tests.rs`: все обязательные тестовые сценарии этапа 6 зелёные.
 Не сделано (предмет следующих частей):
-- Голосовой конвейер (Части 7A, 7B, 8, 9, 10), адаптер Telegram и реальная отправка `telegram.notify_owner` (Этап 6), Web UI / Overlay (6.5A, 6.5B), планировщик задач (Этап 11).
-Ветка/тег: `stage-5b` → `main` / `done-5b`.
+- Голосовой конвейер (Части 7A, 7B, 8, 9, 10), Web UI и Tauri-оверлей (6.5A, 6.5B), планировщик фоновых задач обслуживания (11), стабилизация (12A, 12B).
+Ветка/тег: `stage-6` → `main` / `done-6`.
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
+- `ADR-0003`: базовый формат повторов `RecurrenceSpec`, семантика времени (DST, clock jump, misfire) и границы гарантий `jobs/`.
 Ловушки:
-- Голосовое подтверждение (`ApprovalChannelSource::VoiceConfirmation`) разрешено только для обратимых низкорисковых операций в той же `VoiceSessionId`; внешние отправки, удаление и `AlwaysHighImpact` требуют кнопки сайта/оверлея или Telegram-callback.
-- Любое изменение `resolved_targets`, `canonical_args`, `expected_resource_revision` или `diff_preview` между показом карточки и стартом отклоняется в `verify_post_approval_integrity` и требует нового подтверждения.
-Первый шаг следующей части (по выбору владельца по графу зависимостей §11 Ядра — 7A, 6, 6.5A или 11):
+- Напоминания исполняются строго автономно в `src/jobs/scheduler.rs` без обращения к `llama-server` (Qwen).
+- Если `JobRun` с внешним side effect оборвался в состоянии `executing` и его lease истёк, он переводится в `UnknownOutcome`, а задача ставится на паузу без слепого автоматического повтора.
+Первый шаг следующей части (по графу зависимостей §11 Ядра — 6.5A, 7A или 11):
 - Прочитать `Ядро.md`, задание выбранного этапа, `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план без кода.

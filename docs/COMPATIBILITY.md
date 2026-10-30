@@ -1,3 +1,4 @@
+<!-- docs/COMPATIBILITY.md -->
 # Паспорт совместимости Jarvis (COMPATIBILITY)
 
 Сформировано командой `jarvis doctor`: `2026-10-23T14:47:17.6874219Z`
@@ -44,19 +45,26 @@
 | Отдельное поле `reasoning_content` | `supported` | В `/v1/chat/completions` |
 | Отключение thinking (`chat_template_kwargs.enable_thinking`) | `supported` | `chat_template_kwargs.enable_thinking=false suppressed reasoning_content and produced direct content` |
 | Tool calls (`/v1/chat/completions`) | `supported` | `assembled 1 tool call(s)` |
-| `response_format` `json_schema` (`/v1/chat/completions`) | `supported` | `valid JSON returned: {
-  "ok": true
-}` |
+| `response_format` `json_schema` (`/v1/chat/completions`) | `supported` | `valid JSON returned: {"ok": true}` |
 | `json_schema` (`/completion`) | `supported` | `valid JSON from /completion: {"ok": true}` |
 | Metrics (`GET /metrics`) | `unsupported` | Prometheus/серверные метрики |
 
 ## 5. Проверка совместной сборки тяжёлых зависимостей (tools/dep_probe)
 
 - Статус: `pending` (заполняется после запуска `cargo build --release` в `tools/dep_probe`).
-## 6. Проверка SQLite (`rusqlite 0.32.1`, `bundled`) — Этап 1A
+
+## 6. Проверка SQLite (`rusqlite 0.32.1`, `bundled`) — Этапы 1A..6
 
 | Параметр | Значение |
 | :--- | :--- |
 | Источник SQLite | `rusqlite 0.32.1` (`features = ["bundled"]`) |
-| Наличие `ENABLE_FTS5` в `PRAGMA compile_options` | `supported` (проверено автоматически в `storage::migrations::check_fts5_enabled` и тестом `sqlite_writer_readers_migrations_fts5_and_outbox`) |
+| Наличие `ENABLE_FTS5` в `PRAGMA compile_options` | `supported` (проверено автоматически в `storage::migrations::check_fts5_enabled` и тестах) |
 | Режим журнала на локальном NTFS | `WAL` (`PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `synchronous = NORMAL`) |
+| Актуальная версия схемы БД (`schema_metadata`) | `4` (`0001_initial`, `0002_wiki_core`, `0003_wiki_fts5`, `0004_jobs_and_telegram`) |
+
+## 7. Проверка IANA TZDB (`jiff 0.2.1`) — Этап 6
+
+| Параметр | Значение |
+| :--- | :--- |
+| Источник IANA TimeZone Database на Windows | `jiff 0.2.1` (`tzdb-bundle-platform` по умолчанию) |
+| Проверенные часовые пояса и переходы DST | `Europe/Moscow`, `America/New_York` (DST gap + DST fold проверены в `stage6_telegram_and_jobs_tests`) |

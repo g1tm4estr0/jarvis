@@ -3,7 +3,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
+use crate::adapters::telegram::TelegramConfig;
 use crate::error::ConfigError;
+use crate::jobs::types::JobsConfig;
 use crate::web::types::WebConfig;
 use crate::wiki::WikiConfig;
 
@@ -31,6 +33,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub wiki: WikiConfig,
     pub web: WebConfig,
+    #[serde(default)]
+    pub jobs: JobsConfig,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -430,6 +436,16 @@ impl AppConfig {
             field: "web.*",
             reason: e.to_string(),
         })?;
+        self.jobs.validate().map_err(|reason| ConfigError::Validation {
+            field: "jobs.*",
+            reason,
+        })?;
+        self.telegram
+            .validate()
+            .map_err(|reason| ConfigError::Validation {
+                field: "telegram.*",
+                reason,
+            })?;
 
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
@@ -561,6 +577,8 @@ mod tests {
             storage: StorageConfig::default(),
             wiki: WikiConfig::default(),
             web: WebConfig::default(),
+            jobs: JobsConfig::default(),
+            telegram: TelegramConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),
