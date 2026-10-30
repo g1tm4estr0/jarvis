@@ -1,6 +1,61 @@
 <!-- docs/FILE_MAP.md -->
-# FILE_MAP (обновлено: этап 6 / done-6)
+## Web UI (Этап 6.5A — done)
 
+## src/adapters/web_ui/mod.rs — фасад адаптера локального веб-интерфейса, конфигурация `WebUiConfig` и сервер `WebUiAdapter`, статус: done
+- `pub mod handlers; pub mod protocol; pub mod security; pub mod state;`
+- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] #[serde(deny_unknown_fields)] pub struct WebUiConfig { pub enabled: bool, pub bind_addr: String, pub static_dir: PathBuf, pub token_path: PathBuf, pub protocol_schema_path: PathBuf, pub owner_user_id: String, pub max_body_bytes: usize, pub ws_send_queue_capacity: usize }`
+  - `pub fn validate(&self) -> Result<(), String>`
+  - `pub fn parsed_socket_addr(&self) -> Result<SocketAddr, WebUiError>`
+  - `pub fn parsed_owner_user_id(&self) -> Result<UserId, WebUiError>`
+- `#[derive(Debug, Error)] pub enum WebUiError { NonLoopbackBind(String), InvalidConfig(String), TokenIo { path: String, reason: String }, ForbiddenHost, ForbiddenOrigin, UnauthorizedToken, Core(#[from] CoreError), Io(#[from] std::io::Error) }`
+- `pub struct WebUiAdapter`
+  - `pub fn new(config: WebUiConfig, core: CoreHandle) -> Result<Self, WebUiError>`
+  - `pub fn token(&self) -> &str`
+  - `pub fn state(&self) -> &Arc<WebUiRuntimeState>`
+  - `pub fn router(&self) -> Router`
+  - `pub async fn run(self, cancel_token: CancellationToken) -> Result<(), WebUiError>`
+
+## src/adapters/web_ui/protocol.rs — контракт пакетов WebSocket (`WsEventEnvelope`), DTO REST `/api/*` и генератор схемы `docs/ui_protocol.json`, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct WsEventEnvelope { pub v: u8, pub seq: u64, #[serde(flatten)] pub payload: WsEventPayload }` (`pub fn new(seq: u64, payload: WsEventPayload) -> Self`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] #[serde(tag = "type", content = "data", rename_all = "snake_case")] pub enum WsEventPayload { VoiceState { state: VoiceState, at: String }, WakeDetected { voice_session: VoiceSessionId, source: WakeSource }, PartialTranscript { voice_session: VoiceSessionId, revision: u32, text: String }, RequestAccepted { request: RequestId, channel: Channel }, RequestState { request: RequestId, state: RequestState }, ResponseSegment(UiResponseSegmentDto), ApprovalRequested { operation: OperationId, summary: String, card: Option<UiApprovalCardDto> }, OperationResult { operation: OperationId, outcome: OperationOutcome }, System { level: SystemLevel, message: String } }` (`pub fn from_ui_event(event: &UiEvent, approval_card: Option<UiApprovalCardDto>) -> Self`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiSourceCitationDto { pub source_id: String, pub final_url: String, pub fetched_at: Option<String>, pub snippet_only: bool, pub note: String }` (`pub fn fetched(...) -> Self`, `pub fn snippet_only(...) -> Self`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiResponseSegmentDto { pub request: String, pub generation: String, pub sequence: u32, pub text: String, pub verification_state: VerificationState, pub speech_policy: SpeechPolicy, pub sources: Vec<UiSourceCitationDto> }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiWakeIndicatorDto { pub voice_session: String, pub source: String, pub detected_at: String }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiActiveRequestDto { pub request_id: String, pub channel: String, pub state: String, pub user_text: Option<String>, pub accumulated_response: String, pub verification_state: Option<VerificationState>, pub speech_policy: Option<SpeechPolicy>, pub sources: Vec<UiSourceCitationDto> }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiApprovalCardDto { pub operation_id: String, pub tool_id: String, pub tool_version: String, pub summary: String, pub preview: ApprovalPreview, pub nonce: String, pub expires_at: String }` (`pub fn from_payload(payload: &ApprovalPayload, summary: String) -> Self`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiJobSummaryDto { pub job_id: String, pub title: String, pub status: String, pub detail: String, pub progress_percent: u8 }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct UiServiceStatusDto { pub name: String, pub online: bool, pub detail: String }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct ApiStateResponse { pub v: u8, pub seq: u64, pub voice_state: String, pub voice_state_updated_at: String, pub last_wake: Option<UiWakeIndicatorDto>, pub partial_transcript: Option<String>, pub training_mode_active: bool, pub active_request: Option<UiActiveRequestDto>, pub pending_approvals: Vec<UiApprovalCardDto>, pub jobs: Vec<UiJobSummaryDto>, pub services: Vec<UiServiceStatusDto> }`
+- `pub struct PostMessageRequest`, `pub struct PostMessageResponse`, `pub struct PostCancelRequest`, `pub struct PostCancelResponse`, `pub struct PostApprovalRequest`, `pub struct PostApprovalResponse`, `pub struct PostTrainingModeRequest`, `pub struct UiProtocolSchema`
+- `pub fn generate_ui_protocol_schema_json() -> Result<String, serde_json::Error>`
+- `pub fn write_ui_protocol_schema_file(path: &Path) -> std::io::Result<()>`
+
+## src/adapters/web_ui/security.rs — управление токеном `data/ui_token` и проверки `Host`, `Origin`, `Sec-Fetch-Site` и `ui_token`, статус: done
+- `#[derive(Debug, Clone)] pub struct UiSecurityConfig { pub port: u16, pub expected_token: String }`
+- `#[derive(Debug, Clone)] pub struct UiTokenStore` (`pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self, WebUiError>`, `pub fn token(&self) -> &str`, `pub fn path(&self) -> &Path`)
+- `pub fn verify_host_header(headers: &HeaderMap, expected_port: u16) -> Result<(), WebUiError>`
+- `pub fn verify_origin_header(headers: &HeaderMap, expected_port: u16) -> Result<(), WebUiError>`
+- `pub fn verify_same_origin_navigation(headers: &HeaderMap, expected_port: u16) -> Result<(), WebUiError>`
+- `pub fn verify_ui_token(headers: &HeaderMap, query_token: Option<&str>, expected_token: &str) -> Result<(), WebUiError>`
+- `pub fn inject_bootstrap_token_into_html(raw_html: &str, token: &str) -> String`
+
+## src/adapters/web_ui/state.rs — реактивный трекер состояния `WebUiRuntimeState` и широковещательный канал `WsEventEnvelope`, статус: done
+- `#[derive(Debug, Clone)] pub struct ServiceHealthSnapshot { pub llama_online: bool, pub llama_detail: String, pub searxng_online: bool, pub searxng_detail: String, pub telegram_online: bool, pub telegram_detail: String }`
+- `pub struct WebUiRuntimeState` (владеет каналом `broadcast::Sender<WsEventEnvelope>`, ёмкость `ws_send_queue_capacity`, по умолчанию 128)
+  - `pub fn new(core: CoreHandle, security: UiSecurityConfig, owner_user_id: UserId, static_dir: PathBuf, max_body_bytes: usize, ws_capacity: usize) -> Arc<Self>`
+  - `pub fn core(&self) -> &CoreHandle`, `pub fn security(&self) -> &UiSecurityConfig`, `pub fn owner_user_id(&self) -> UserId`, `pub fn static_dir(&self) -> &PathBuf`, `pub fn max_body_bytes(&self) -> usize`, `pub fn current_seq(&self) -> u64`
+  - `pub fn subscribe_ws(&self) -> broadcast::Receiver<WsEventEnvelope>`
+  - `pub fn record_outbound_user_message(&self, request_id: RequestId, text: String)`
+  - `pub fn attach_sources_to_request(&self, request_id: RequestId, sources: Vec<UiSourceCitationDto>)`
+  - `pub fn remove_pending_approval(&self, operation_id: OperationId)`
+  - `pub fn set_service_health(&self, health: ServiceHealthSnapshot)`
+  - `pub fn set_jobs_snapshot(&self, jobs: Vec<UiJobSummaryDto>)`
+  - `pub fn set_training_mode(&self, active: bool) -> WsEventEnvelope`
+  - `pub fn ingest_ui_event(&self, event: UiEvent) -> Option<WsEventEnvelope>`
+  - `pub fn snapshot_state(&self) -> ApiStateResponse`
+
+## src/adapters/web_ui/handlers.rs — маршруты HTTP/WS `axum` и middleware безопасности, статус: done
+- `pub fn build_web_ui_router(state: Arc<WebUiRuntimeState>) -> Router`
 ## Корень
 - `Cargo.toml` — workspace, пакет `jarvis`; features: `telegram`, `web-ui`, `voice`, `oww`, `semantic`, `tts-sidecar`; exclude: `tools/dep_probe`, `overlay/src-tauri`; bench: `wiki_retrieval_bench`. Статус: done.
 - `rust-toolchain.toml` — `stable`, `x86_64-pc-windows-msvc`. Статус: done.

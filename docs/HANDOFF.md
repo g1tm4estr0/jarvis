@@ -1,19 +1,19 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 6 (Telegram Adapter & Autonomous Jobs Scheduler)
-Сделано в Этапе 6:
-- `migrations/0004_jobs_and_telegram.sql`: таблицы `adapter_checkpoints`, `jobs`, `job_runs`, `job_deliveries` и `telegram_approval_callbacks`.
-- `src/adapters/telegram/*`: авторизация строго по числовым `allowed_user_ids` и `allowed_chat_ids` в `Private`-чатах (`@username` никогда не используется для авторизации); дедупликация `update_id` через устойчивый checkpoint в `adapter_checkpoints`; sliding rate limiter; команды `/stop` (`CancelTarget::CurrentInteractive`), `/status`, `/jobs`; явный `/resume` между каналами; HTML-экранирование и chunking (`<= 4096` символов); непрозрачные одноразовые server-side inline-кнопки подтверждения `cb_a:<uuid>` / `cb_r:<uuid>` с TTL и защитой от двойного клика; исполнение `telegram.notify_owner`.
-- `src/jobs/*`: автономный планировщик `JobScheduler` без участия Qwen (`ADR-0003`); детерминированный `RecurrenceSpec` (`Once`, `EveryInterval`, `Daily`, `Weekly`) на `jiff`; разрешение DST gap и DST fold; `ClockJumpDetector` при выходе ПК из сна/гибернации; `MisfirePolicy` со схлопыванием пачки пропущенных слотов; транзакционный захват lease без удержания writer-транзакции при доставке (инвариант N8); перевод прерванных внешних действий в `UnknownOutcome` без слепого повтора (инвариант N11); дедупликация доставок в `job_deliveries` по `(job_id, scheduled_for_utc, channel)`.
-- `tests/stage6_telegram_and_jobs_tests.rs`: все обязательные тестовые сценарии этапа 6 зелёные.
+# HANDOFF после Этапа 6.5A (Web UI Server, Loopback Security, Browser UI & Voice State Visualization)
+Сделано в Этапе 6.5A:
+- `src/adapters/web_ui/{mod,protocol,security,state,handlers}.rs`: сервер `axum` на `127.0.0.1:8765`, раздача статики из `ui/`, маршруты `GET /api/state`, `POST /api/{message,cancel,approval,training}`, `GET /ws` и автогенерация схемы `docs/ui_protocol.json` через `schemars`.
+- Локальная безопасность: строгая проверка `Host` (`127.0.0.1:<port>` / `localhost:<port>`), `Origin` на `POST` и `WS`, `Sec-Fetch-Site` на `GET /`, отсутствие CORS, 256-битный `data/ui_token` и защита от replay `ApprovalDecision` (`409 Conflict`).
+- `WebUiRuntimeState`: монотонный счётчик `seq`, фильтрация `PartialTranscript` строго после `WakeDetected` / `WakeConfirmed` / `CapturingQuery`, синхронизация карточек подтверждения с `ApprovalManager`.
+- Фронтенд `ui/`: интегрирован прототип владельца с боевым `HttpJarvisClient.js`, всегда видимой кнопкой «Стоп», карточками `ApprovalRequested`, источниками (`final_url`, `fetched_at` или сниппет-пометкой), бейджами `VerificationState`, индикатором `WakeDetected`, кнопкой режима `Training` и профилем WebGL `powerPreference: 'low-power'`.
+- `tests/stage6_5a_web_ui_and_security_tests.rs`: все тесты безопасности, протокола, подтверждений и отмены зелёные.
 Не сделано (предмет следующих частей):
-- Голосовой конвейер (Части 7A, 7B, 8, 9, 10), Web UI и Tauri-оверлей (6.5A, 6.5B), планировщик фоновых задач обслуживания (11), стабилизация (12A, 12B).
-Ветка/тег: `stage-6` → `main` / `done-6`.
+- Голосовой конвейер (Части 7A, 7B, 8, 9, 10), планировщик задач (Этап 11), Tauri-оверлей (Часть 6.5B), финальная стабилизация (12A, 12B).
+Ветка/тег: `stage-6.5a` → `main` / `done-6.5a`.
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
-- `ADR-0003`: базовый формат повторов `RecurrenceSpec`, семантика времени (DST, clock jump, misfire) и границы гарантий `jobs/`.
 Ловушки:
-- Напоминания исполняются строго автономно в `src/jobs/scheduler.rs` без обращения к `llama-server` (Qwen).
-- Если `JobRun` с внешним side effect оборвался в состоянии `executing` и его lease истёк, он переводится в `UnknownOutcome`, а задача ставится на паузу без слепого автоматического повтора.
-Первый шаг следующей части (по графу зависимостей §11 Ядра — 6.5A, 7A или 11):
+- `data/ui_token` является локальным секретом и НЕ должен попадать в Git (каталог `data/` уже в `.gitignore`).
+- При пропуске `seq` или получении `ws_lagged` клиент обязан запрашивать `GET /api/state` и продолжать с нового `seq`, не пытаясь «догнать» пропущенные события.
+Первый шаг следующей части (7A, 11 или 6.5B по выбору владельца):
 - Прочитать `Ядро.md`, задание выбранного этапа, `docs/FILE_MAP.md`, `docs/HANDOFF.md` и `docs/IMPLEMENTATION_STATUS.md`, выдать план без кода.
