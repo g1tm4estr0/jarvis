@@ -28,6 +28,11 @@ pub const MIGRATIONS: &[MigrationSpec] = &[
         name: "0003_wiki_fts5",
         sql: include_str!("../../migrations/0003_wiki_fts5.sql"),
     },
+    MigrationSpec {
+        version: 4,
+        name: "0004_jobs_and_telegram",
+        sql: include_str!("../../migrations/0004_jobs_and_telegram.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

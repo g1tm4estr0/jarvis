@@ -1,17 +1,17 @@
 <!-- docs/FILE_MAP.md -->
-# FILE_MAP (обновлено: этап 5B / done-5b)
+# FILE_MAP (обновлено: этап 6 / done-6)
 
 ## Корень
 - `Cargo.toml` — workspace, пакет `jarvis`; features: `telegram`, `web-ui`, `voice`, `oww`, `semantic`, `tts-sidecar`; exclude: `tools/dep_probe`, `overlay/src-tauri`; bench: `wiki_retrieval_bench`. Статус: done.
 - `rust-toolchain.toml` — `stable`, `x86_64-pc-windows-msvc`. Статус: done.
 - `.gitignore`, `README.md`, `config/default.toml` — done.
-- `migrations/0001_initial.sql`, `migrations/0002_wiki_core.sql`, `migrations/0003_wiki_fts5.sql` — done.
+- `migrations/0001_initial.sql`, `migrations/0002_wiki_core.sql`, `migrations/0003_wiki_fts5.sql`, `migrations/0004_jobs_and_telegram.sql` — done.
 
 ## src
-- `src/lib.rs` — модули `adapters`, `config`, `core`, `error`, `llm`, `security`, `skills`, `storage`, `telemetry`, `web`, `wiki`. Статус: done.
+- `src/lib.rs` — модули `adapters`, `config`, `core`, `error`, `jobs`, `llm`, `security`, `skills`, `storage`, `telemetry`, `web`, `wiki`. Статус: done.
 - `src/main.rs` — точка входа бинарника и Tokio runtime. Статус: done.
-- `src/error.rs` — `ConfigError`, `LlmError`, `CoreError`, `StorageError`, `AppError` (включая `Web(#[from] WebError)`). Статус: done.
-- `src/config.rs` — `AppConfig { llm, limits, cpu_pool, storage, wiki, web: WebConfig (#[serde(default)]), telemetry, paths }`, `SecretsConfig`, `LoadedConfig`; `load`, `validate`, `to_effective_non_secret_toml`; `SecretsConfig::validate`. Статус: done.
+- `src/error.rs` — `ConfigError`, `LlmError`, `CoreError`, `StorageError`, `AppError` (включая `Web(#[from] WebError)`, `Job(#[from] JobError)`, `Telegram(#[from] TelegramError)`). Статус: done.
+- `src/config.rs` — `AppConfig { llm, limits, cpu_pool, storage, wiki, web, jobs: JobsConfig (#[serde(default)]), telegram: TelegramConfig (#[serde(default)]), telemetry, paths }`, `SecretsConfig`, `LoadedConfig`; `load`, `validate`, `to_effective_non_secret_toml`; `SecretsConfig::validate`. Статус: done.
 
 ## Core
 - `src/core/mod.rs` — `CoreHandle` (`new`, `register_skill`, `approval_manager`, `entity_locks`, `cpu_pool`, `storage`, `owned_children`, `submit`, `submit_with_options`, `submit_with_identity`, `cancel`, `decide_approval`, `decide_approval_with_source`, `subscribe`, `shutdown`). Статус: done.
@@ -48,11 +48,13 @@
 - `pub fn canonicalize_json_str(raw_json: &str) -> String`
 - `pub fn sha256_hex(bytes: &[u8]) -> String`
 
-## Storage / Telemetry / Adapters / LLM / Wiki / Web
+## Storage / Telemetry / LLM / Wiki / Web
+- `src/storage/mod.rs` — `pub mod db; pub mod migrations; pub mod outbox; pub mod repositories; pub use db::StorageDb;`. Статус: done.
+- `src/storage/migrations.rs` — `MIGRATIONS` (версии 1..=4, включая `0004_jobs_and_telegram`). Статус: done.
 - `src/storage/repositories.rs` — `SessionRecord`, `RequestRecord`, `OperationRecord`, `OperationEventRecord`, `ApprovalRecord`, `DurableJobStubRecord`; `upsert_session_tx`, `insert_request_from_context_tx`, `update_request_state_tx`, `get_request_by_id`, `insert_operation_tx`, `append_operation_event_tx`, `complete_operation_tx` (защита инварианта N4 от перезаписи `succeeded`), `get_operation_by_id`, `list_operation_events`, `insert_approval_tx`, `update_approval_status_tx`, `get_approval_by_operation_id`, `upsert_durable_job_stub_tx`, `get_durable_job_stub`. Статус: done.
-- `src/storage/*`, `src/telemetry/*`, `src/adapters/*`, `src/llm/*`, `src/wiki/*`, `src/web/*` — статус: done.
+- `src/storage/*`, `src/telemetry/*`, `src/llm/*`, `src/wiki/*`, `src/web/*` — статус: done.
 
-## Skills (Этап 5A + 5B — done)
+## Skills (Этап 5A + 5B + 6 — done)
 
 ## src/skills/mod.rs — фасад подсистемы навыков, каталога, исполнителя, жизненного цикла, верификатора и шлюза публикации, статус: done
 - `pub mod builtin; pub mod catalog; pub mod executor; pub mod gate; pub mod lifecycle; pub mod types; pub mod verifier;`
@@ -94,13 +96,130 @@
   - `pub fn classify_policy(&self, raw_text: &str, explicit: Option<ResponsePolicy>) -> ResponsePolicy`
   - `pub fn evaluate_and_build_segment(&self, request: RequestId, generation: GenerationId, sequence: u32, raw_text: &str, explicit_policy: Option<ResponsePolicy>, verification_ctx: &VerificationContext) -> Option<ResponseSegment>`
 
-## src/skills/types.rs — канонические типы паспорта навыка `SkillDescriptor`, результата `SkillExecutionResult`, ошибок `SkillError` и трейта `Skill`, статус: done
-- Все типы 5A + новые варианты `SkillError`: `ApprovalRejected`, `ApprovalExpired`, `ApprovalStateChanged`, `CancelledBeforeExecution`.
-- Расширение трейта `Skill`: `fn build_approval_preview`, `fn expected_resource_revision`, `fn content_attachment_hashes`, `fn is_reversible_low_risk`.
+## src/skills/types.rs, src/skills/catalog.rs, src/skills/builtin.rs, src/skills/executor.rs — статус: done
+- В `JobsListPlaceholderSkill` добавлен `pub fn with_scheduler(scheduler: Arc<JobScheduler>) -> Self`.
+- В `TelegramNotifyOwnerPlaceholderSkill` добавлен `pub fn with_dispatcher(dispatcher: Arc<TelegramUpdateDispatcher>) -> Self`.
 
-## src/skills/catalog.rs, src/skills/builtin.rs, src/skills/executor.rs — статус: done
-- В `SkillExecutor` добавлены `pub fn with_approval_manager(self, approval_manager: ApprovalManager) -> Self` и `pub fn approval_manager(&self) -> Option<&ApprovalManager>`.
+## Jobs (Этап 6 — done)
+
+## src/jobs/mod.rs — фасад домена фоновых задач и расписаний, статус: done
+- `pub mod repository; pub mod scheduler; pub mod time; pub mod types;`
+- Реэкспорт `JobRepository`, `JobDeliveryOutcome`, `JobNotificationSink`, `JobScheduler`, `RecoveryReport`, `TickReport`, функций `time::*` и типов `types::*`.
+
+## src/jobs/types.rs — канонические типы расписаний, повторов и статусов исполнения (п. 4, 5 `6.md`, ADR-0003), статус: done
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub struct JobRunId(pub Uuid);` (`pub fn new_v7() -> Self`, `pub fn parse_str(s: &str) -> Result<Self, uuid::Error>`)
+- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct JobsConfig { pub default_timezone: String, pub tick_interval_ms: u64, pub lease_ttl_secs: u64, pub clock_jump_threshold_secs: i64, pub max_catchup_runs_limit: u32, pub max_active_jobs_per_user: usize }` (`pub fn validate(&self) -> Result<(), String>`)
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)] pub enum WeekdaySpec { Mon, Tue, Wed, Thu, Fri, Sat, Sun }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum RecurrenceSpec { Once { local_datetime: String }, EveryInterval { every_seconds: u64 }, Daily { hour: u8, minute: u8, second: u8 }, Weekly { days: Vec<WeekdaySpec>, hour: u8, minute: u8, second: u8 } }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum MisfirePolicy { Skip, FireOnceNow { max_lateness_secs: u64 }, CatchUpBounded { max_catchup_runs: u32 } }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum JobStatus { Active, Paused, Completed, Cancelled, Failed }` (`pub fn as_str(self) -> &'static str`, `pub fn parse_db(s: &str) -> Result<Self, JobError>`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct StandingGrantScope { pub grant_id: String, pub allowed_action_kind: String, pub allowed_action_version: u32, pub remaining_runs: u32, pub expires_at_utc: i64 }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum JobApprovalPolicy { PreApprovedLowRisk, RequireApprovalEveryRun, ScopedStandingGrant { scope: StandingGrantScope } }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum JobActionSpec { Reminder { message: String, deliver_via_telegram: bool, deliver_via_voice: bool }, NotifyOwner { message: String, urgency: String }, SkillCall { skill_id: String, skill_version: String, args: Value, has_external_side_effect: bool } }` (`pub fn action_kind_str(&self) -> &'static str`, `pub fn has_external_side_effect(&self) -> bool`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct Job { pub job_id: JobId, pub owner: UserId, pub title: String, pub action: JobActionSpec, pub action_version: u32, pub timezone_iana: String, pub local_rule_text: String, pub recurrence: RecurrenceSpec, pub next_run_at_utc: Option<i64>, pub misfire_policy: MisfirePolicy, pub status: JobStatus, pub approval_policy: JobApprovalPolicy, pub created_at_utc: i64, pub updated_at_utc: i64 }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct JobLease { pub lease_owner: String, pub lease_expires_at_utc: i64 }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum JobRunState { Leased, Executing, AwaitingApproval, Succeeded, Failed, SkippedMisfire, UnknownOutcome, Cancelled }` (`pub fn as_str(self) -> &'static str`, `pub fn parse_db(s: &str) -> Result<Self, JobError>`, `pub fn is_terminal(self) -> bool`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct JobRun { pub run_id: JobRunId, pub job_id: JobId, pub scheduled_for_utc: i64, pub attempt: u32, pub lease: Option<JobLease>, pub execution_state: JobRunState, pub has_external_side_effect: bool, pub result_reference: Option<String>, pub error_message: Option<String>, pub started_at_utc: i64, pub finished_at_utc: Option<i64> }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct DeliveryDedupKey { pub job_id: JobId, pub scheduled_for_utc: i64, pub channel: Channel }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct DeliveryRecord { pub key: DeliveryDedupKey, pub run_id: JobRunId, pub provider_message_ref: Option<String>, pub delivered_at_utc: i64 }`
+- `#[derive(Debug, Error)] pub enum JobError`
+
+## src/jobs/time.rs — расчёт расписаний на `jiff`, DST gap/fold, misfire и детекция скачков системных часов, статус: done
+- `pub fn compute_initial_next_run_utc(recurrence: &RecurrenceSpec, tz_iana: &str, now_utc: i64) -> Result<Option<i64>, JobError>`
+- `pub fn compute_next_run_after_utc(recurrence: &RecurrenceSpec, tz_iana: &str, reference_utc: i64) -> Result<Option<i64>, JobError>`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct MisfireDecision { pub runs_to_fire_now: Vec<i64>, pub skipped_slots_count: u32, pub next_future_run_utc: Option<i64> }`
+- `pub fn evaluate_misfire(recurrence: &RecurrenceSpec, tz_iana: &str, first_due_utc: i64, now_utc: i64, policy: &MisfirePolicy, hard_catchup_cap: u32) -> Result<MisfireDecision, JobError>`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ClockJumpEvent { pub expected_wall_utc: i64, pub observed_wall_utc: i64, pub drift_secs: i64 }`
+- `#[derive(Debug, Clone)] pub struct ClockJumpDetector` (`pub fn new(initial_wall_utc: i64, initial_monotonic: Instant, threshold_secs: i64) -> Self`, `pub fn observe(&mut self, now_wall_utc: i64, now_monotonic: Instant) -> Option<ClockJumpEvent>`)
+
+## src/jobs/repository.rs — транзакционное хранилище SQLite для `jobs`, `job_runs`, `job_deliveries` и `adapter_checkpoints`, статус: done
+- `#[derive(Clone)] pub struct JobRepository` (`pub fn new(db: StorageDb) -> Self`, `pub fn db(&self) -> &StorageDb`)
+- `pub fn get_adapter_checkpoint(conn: &Connection, adapter_name: &str, key: &str) -> Result<Option<String>, StorageError>`
+- `pub fn upsert_adapter_checkpoint_tx(tx: &Transaction<'_>, adapter_name: &str, key: &str, value: &str, updated_at_utc: i64) -> Result<(), StorageError>`
+- `pub fn insert_job_tx(tx: &Transaction<'_>, job: &Job) -> Result<(), JobError>`
+- `pub fn get_job(conn: &Connection, job_id: JobId) -> Result<Option<Job>, JobError>`
+- `pub fn list_jobs_for_user(conn: &Connection, owner: Option<UserId>, status_filter: Option<JobStatus>, limit: usize) -> Result<Vec<Job>, JobError>`
+- `pub fn list_due_jobs(conn: &Connection, now_utc: i64, limit: usize) -> Result<Vec<Job>, JobError>`
+- `pub fn update_job_schedule_and_status_tx(tx: &Transaction<'_>, job_id: JobId, next_run_at_utc: Option<i64>, status: JobStatus, approval_policy: &JobApprovalPolicy, now_utc: i64) -> Result<(), JobError>`
+- `pub fn update_job_timezone_tx(tx: &Transaction<'_>, job_id: JobId, new_timezone_iana: &str, now_utc: i64) -> Result<Job, JobError>`
+- `pub fn try_acquire_job_run_lease_tx(tx: &Transaction<'_>, job_id: JobId, scheduled_for_utc: i64, lease_owner: &str, lease_ttl_secs: u64, has_external_side_effect: bool, now_utc: i64) -> Result<Option<JobRun>, JobError>`
+- `pub fn mark_run_executing_tx(tx: &Transaction<'_>, run_id: JobRunId, lease_owner: &str, now_utc: i64) -> Result<bool, JobError>`
+- `pub fn complete_job_run_tx(tx: &Transaction<'_>, run_id: JobRunId, final_state: JobRunState, result_reference: Option<&str>, error_message: Option<&str>, now_utc: i64) -> Result<(), JobError>`
+- `pub fn recover_expired_leases_tx(tx: &Transaction<'_>, now_utc: i64) -> Result<Vec<JobRun>, JobError>`
+- `pub fn list_runs_for_job(conn: &Connection, job_id: JobId) -> Result<Vec<JobRun>, JobError>`
+- `pub fn is_delivered(conn: &Connection, key: &DeliveryDedupKey) -> Result<bool, JobError>`
+- `pub fn record_delivery_tx(tx: &Transaction<'_>, record: &DeliveryRecord) -> Result<bool, JobError>`
+
+## src/jobs/scheduler.rs — автономный планировщик `JobScheduler` (без Qwen, инварианты N4, N8, N11), статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub enum JobDeliveryOutcome { Delivered { provider_ref: Option<String> }, Failed { reason: String }, UnknownOutcome { reason: String } }`
+- `pub trait JobNotificationSink: Send + Sync { fn deliver<'a>(&'a self, job: &'a Job, run_id: JobRunId, scheduled_for_utc: i64, channel: Channel, message: &'a str) -> Pin<Box<dyn Future<Output = JobDeliveryOutcome> + Send + 'a>>; }`
+- `#[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct RecoveryReport { pub expired_runs_recovered: usize, pub unknown_outcome_runs: Vec<JobRunId>, pub failed_leased_runs: Vec<JobRunId> }`
+- `#[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct TickReport { pub clock_jump: Option<ClockJumpEvent>, pub expired_runs_recovered: usize, pub runs_succeeded: Vec<JobRunId>, pub runs_awaiting_approval: Vec<JobRunId>, pub runs_unknown_outcome: Vec<JobRunId>, pub runs_failed: Vec<JobRunId>, pub misfire_skipped_slots: u32 }`
+- `pub struct JobScheduler`
+  - `pub fn new(storage: StorageDb, config: JobsConfig, worker_id: impl Into<String>, sink: Option<Arc<dyn JobNotificationSink>>, proactive_external_enabled: bool) -> Self`
+  - `pub fn set_proactive_external_enabled(&self, enabled: bool)`
+  - `pub fn is_proactive_external_enabled(&self) -> bool`
+  - `pub async fn create_job(&self, job: Job) -> Result<Job, JobError>`
+  - `pub async fn get_job(&self, job_id: JobId) -> Result<Option<Job>, JobError>`
+  - `pub async fn list_jobs(&self, owner: Option<UserId>, status_filter: Option<JobStatus>, limit: usize) -> Result<Vec<Job>, JobError>`
+  - `pub async fn list_job_runs(&self, job_id: JobId) -> Result<Vec<JobRun>, JobError>`
+  - `pub async fn change_job_timezone(&self, job_id: JobId, new_timezone_iana: &str, now_utc: i64) -> Result<Job, JobError>`
+  - `pub async fn cancel_job(&self, job_id: JobId, now_utc: i64) -> Result<(), JobError>`
+  - `pub async fn recover_on_startup(&self, now_utc: i64) -> Result<RecoveryReport, JobError>`
+  - `pub async fn tick_at(&self, now_utc: i64, now_monotonic: Instant) -> Result<TickReport, JobError>`
+  - `pub async fn run_loop(self: Arc<Self>, cancel: CancellationToken)`
+
+## Adapters (CLI + Telegram — done; Web UI — planned)
+- `src/adapters/mod.rs` — `pub mod cli; pub mod telegram;`. Статус: done.
+- `src/adapters/cli.rs` — статус: done.
+
+## src/adapters/telegram/mod.rs — фасад Telegram-адаптера, конфигурация и контракт транспорта, статус: done
+- `pub mod callbacks; pub mod dispatcher; pub mod formatting; pub mod identity;`
+- `pub const ADAPTER_NAME_TELEGRAM: &str = "telegram";`
+- `pub const CHECKPOINT_KEY_LAST_UPDATE_ID: &str = "last_update_id";`
+- `pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;`
+- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)] pub struct TelegramConfig` (`pub fn validate(&self) -> Result<(), String>`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct TgIncomingMessage`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct TgIncomingCallbackQuery`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum TgUpdateKind { Message(TgIncomingMessage), CallbackQuery(TgIncomingCallbackQuery), Unsupported }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct TgUpdate { pub update_id: i64, pub kind: TgUpdateKind }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct TgSentMessage { pub chat_id: i64, pub message_id: i64 }`
+- `pub trait TelegramBotTransport: Send + Sync` (`get_updates`, `send_html_message`, `disable_message_buttons`, `answer_callback_query`)
+- `#[derive(Debug, Error)] pub enum TelegramError`
+
+## src/adapters/telegram/identity.rs — проверка числовых `user_id`/`chat_id`, типа чата и явный `resume`, статус: done
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum TelegramChatType { Private, Group, Supergroup, Channel }`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct AuthorizeMessageInput`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct AuthorizeCallbackInput`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct AuthorizedTelegramContext`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub enum ExplicitResumeRef { Session(SessionId), Request { request_id: RequestId, derived_session: SessionId } }`
+- `pub fn extract_explicit_resume_ref(raw_text: &str) -> (Option<ExplicitResumeRef>, String)`
+- `pub struct TelegramIdentityGuard` (`pub fn new(config: TelegramConfig) -> Result<Self, TelegramError>`, `pub fn owner_user_id(&self) -> UserId`, `pub fn authorize_message(&self, input: &AuthorizeMessageInput, explicit_resume: Option<&ExplicitResumeRef>) -> Result<AuthorizedTelegramContext, TelegramError>`, `pub fn authorize_callback(&self, input: &AuthorizeCallbackInput) -> Result<UserId, TelegramError>`)
+
+## src/adapters/telegram/formatting.rs — безопасное экранирование HTML, маркировка `VerificationState` и разбиение текста, статус: done
+- `pub fn escape_html(raw: &str) -> String`
+- `pub fn format_response_html(text: &str, verification_state: VerificationState) -> String`
+- `pub fn chunk_telegram_message(text: &str, max_chars: usize) -> Vec<String>`
+
+## src/adapters/telegram/callbacks.rs — непрозрачные одноразовые server-side inline-кнопки подтверждения, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ApprovalInlineButton { pub text: String, pub callback_data: String }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct TelegramCallbackRecord`
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub struct CallbackRegistration`
+- `#[derive(Clone)] pub struct TelegramApprovalCallbackManager` (`pub fn new(storage: StorageDb, ttl_secs: u64) -> Self`, `pub async fn register_approval_card(...) -> Result<CallbackRegistration, TelegramError>`, `pub async fn bind_sent_message_id(&self, callback_id: &str, telegram_message_id: i64) -> Result<(), TelegramError>`, `pub fn parse_callback_data(data: &str) -> Result<(String, ApprovalVote), TelegramError>`, `pub async fn get_record(&self, callback_id: &str) -> Result<Option<TelegramCallbackRecord>, TelegramError>`, `pub async fn handle_callback_decision(...) -> Result<(TelegramCallbackRecord, ApprovalVote), TelegramError>`)
+
+## src/adapters/telegram/dispatcher.rs — диспетчер `Update`, checkpoint `update_id`, rate limit, команды и HTTP-транспорт, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq)] pub enum TelegramDispatchOutcome`
+- `pub struct TelegramUpdateDispatcher` (`pub fn new(...) -> Result<Self, TelegramError>`, `pub fn callback_manager(&self) -> &TelegramApprovalCallbackManager`, `pub fn identity_guard(&self) -> &TelegramIdentityGuard`, `pub async fn load_checkpoint_update_id(&self) -> Result<Option<i64>, TelegramError>`, `pub async fn handle_update(&self, update: TgUpdate, now_utc: i64, now_monotonic: Instant) -> Result<TelegramDispatchOutcome, TelegramError>`, `pub async fn send_approval_request_card(...) -> Result<(String, TgSentMessage), TelegramError>`, `pub async fn send_proactive_owner_message(&self, raw_message: &str) -> Result<TgSentMessage, TelegramError>`)
+- `pub struct TelegramAdapter` (`pub fn new(...) -> Self`, `pub async fn run(&self, cancel: CancellationToken) -> Result<(), TelegramError>`)
+- `pub fn resolve_bot_token(secrets: &SecretsConfig) -> Result<String, TelegramError>`
+- `pub struct ReqwestTelegramTransport` (`pub fn new(config: &TelegramConfig, bot_token: &str) -> Result<Self, TelegramError>`)
 
 ## Тесты и бенчмарки
-- `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs`, `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs`, `tests/stage3_retrieval_and_budget_tests.rs`, `tests/stage4a_web_lookup_snippet_tests.rs`, `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`, `tests/stage5a_skills_catalog_and_executor_tests.rs`, `tests/stage5b_approvals_verifier_gate_and_limits_tests.rs` — done.
+- `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs`, `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs`, `tests/stage3_retrieval_and_budget_tests.rs`, `tests/stage4a_web_lookup_snippet_tests.rs`, `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`, `tests/stage5a_skills_catalog_and_executor_tests.rs`, `tests/stage5b_approvals_verifier_gate_and_limits_tests.rs`, `tests/stage6_telegram_and_jobs_tests.rs` — done.
 - `benches/wiki_retrieval_bench.rs` — done.
+
+## Запланированные каналы и модули (НЕ v1, кода нет)
+- `BraveProvider` (web) — planned.
+- Голосовые сообщения внутри Telegram — planned после этапа 8.
+- Почта, соцсети, другие мессенджеры — planned (вне v1).
+- `overlay/src-tauri` — planned (Этап 6.5B).

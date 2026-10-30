@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::adapters::telegram::TelegramError;
+use crate::jobs::types::JobError;
 use crate::web::types::WebError;
 
 #[derive(Debug, Error)]
@@ -114,6 +116,10 @@ pub enum AppError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Web(#[from] WebError),
+    #[error(transparent)]
+    Job(#[from] JobError),
+    #[error(transparent)]
+    Telegram(#[from] TelegramError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

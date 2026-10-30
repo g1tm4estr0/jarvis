@@ -8,8 +8,11 @@ use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::adapters::telegram::TelegramUpdateDispatcher;
 use crate::core::request::OperationOutcome;
 use crate::error::CoreError;
+use crate::jobs::scheduler::JobScheduler;
+use crate::jobs::types::JobStatus;
 use crate::security::policy::Capability;
 use crate::skills::catalog::{
     SelectedSkillSchema, SkillCatalog, SkillCatalogSearchHit, SkillCatalogSearchRequest,
@@ -1159,6 +1162,7 @@ pub struct JobsListResult {
 
 pub struct JobsListPlaceholderSkill {
     descriptor: SkillDescriptor,
+    scheduler: Option<Arc<JobScheduler>>,
 }
 
 impl Default for JobsListPlaceholderSkill {
@@ -1218,7 +1222,16 @@ impl JobsListPlaceholderSkill {
             ],
         };
 
-        Self { descriptor }
+        Self {
+            descriptor,
+            scheduler: None,
+        }
+    }
+
+    pub fn with_scheduler(scheduler: Arc<JobScheduler>) -> Self {
+        let mut s = Self::new();
+        s.scheduler = Some(scheduler);
+        s
     }
 }
 
@@ -1262,14 +1275,58 @@ impl Skill for JobsListPlaceholderSkill {
 
     fn execute<'a>(
         &'a self,
-        _validated_args: Value,
-        _ctx: SkillContext,
+        validated_args: Value,
+        ctx: SkillContext,
     ) -> Pin<Box<dyn Future<Output = Result<SkillExecutionOutput, CoreError>> + Send + 'a>> {
         Box::pin(async move {
-            Err(CoreError::ResourceRejected(
-                "skill_unavailable: jobs.list registered as descriptor in stage 5A; execution is unavailable until stage 6"
-                    .to_string(),
-            ))
+            let Some(ref scheduler) = self.scheduler else {
+                return Err(CoreError::ResourceRejected(
+                    "skill_unavailable: jobs.list registered as descriptor in stage 5A; execution is unavailable until stage 6"
+                        .to_string(),
+                ));
+            };
+            let parsed: JobsListArgs = serde_json::from_value(validated_args)
+                .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+            let status_filter = match parsed
+                .status_filter
+                .as_deref()
+                .unwrap_or("all")
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "active" | "scheduled" => Some(JobStatus::Active),
+                "completed" => Some(JobStatus::Completed),
+                _ => None,
+            };
+            let limit = parsed.limit.unwrap_or(20).clamp(1, 50);
+            let jobs = scheduler
+                .list_jobs(Some(ctx.user_id), status_filter, limit)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let jobs_json: Vec<Value> = jobs
+                .iter()
+                .filter_map(|j| serde_json::to_value(j).ok())
+                .collect();
+            let res_dto = JobsListResult {
+                status: "ok".to_string(),
+                jobs: jobs_json,
+            };
+            let structured = serde_json::to_value(&res_dto)
+                .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+            Ok(SkillExecutionOutput {
+                content: serde_json::to_string(&structured).unwrap_or_default(),
+                contains_external_claims: false,
+                structured_output: Some(structured),
+                outcome: OperationOutcome::Succeeded,
+                provider_reference: Some("local_jobs_db".to_string()),
+                observed_effect: ObservedEffect::ReadItems {
+                    count: res_dto.jobs.len(),
+                },
+                safe_summary: format!("jobs.list: возвращено {} задач", res_dto.jobs.len()),
+                retryability: Retryability::Retryable,
+                evidence: Vec::new(),
+            })
         })
     }
 }
@@ -1297,6 +1354,7 @@ pub struct TelegramNotifyOwnerResult {
 
 pub struct TelegramNotifyOwnerPlaceholderSkill {
     descriptor: SkillDescriptor,
+    dispatcher: Option<Arc<TelegramUpdateDispatcher>>,
 }
 
 impl Default for TelegramNotifyOwnerPlaceholderSkill {
@@ -1359,7 +1417,16 @@ impl TelegramNotifyOwnerPlaceholderSkill {
             ],
         };
 
-        Self { descriptor }
+        Self {
+            descriptor,
+            dispatcher: None,
+        }
+    }
+
+    pub fn with_dispatcher(dispatcher: Arc<TelegramUpdateDispatcher>) -> Self {
+        let mut s = Self::new();
+        s.dispatcher = Some(dispatcher);
+        s
     }
 }
 
@@ -1404,9 +1471,37 @@ impl Skill for TelegramNotifyOwnerPlaceholderSkill {
 
     fn execute<'a>(
         &'a self,
-        _validated_args: Value,
+        validated_args: Value,
         _ctx: SkillContext,
     ) -> Pin<Box<dyn Future<Output = Result<SkillExecutionOutput, CoreError>> + Send + 'a>> {
-        Box::pin(async move { Err(CoreError::ApprovalsUnavailable) })
+        Box::pin(async move {
+            let Some(ref dispatcher) = self.dispatcher else {
+                return Err(CoreError::ApprovalsUnavailable);
+            };
+            let parsed: TelegramNotifyOwnerArgs = serde_json::from_value(validated_args)
+                .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+            let sent = dispatcher
+                .send_proactive_owner_message(parsed.message.trim())
+                .await
+                .map_err(|e| CoreError::ResourceRejected(format!("telegram.notify_owner failed: {e}")))?;
+            let msg_ref = format!("tg:{}:{}", sent.chat_id, sent.message_id);
+            let res_dto = TelegramNotifyOwnerResult {
+                delivered: true,
+                message_id: Some(msg_ref.clone()),
+            };
+            let structured = serde_json::to_value(&res_dto)
+                .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+            Ok(SkillExecutionOutput {
+                content: serde_json::to_string(&structured).unwrap_or_default(),
+                contains_external_claims: false,
+                structured_output: Some(structured),
+                outcome: OperationOutcome::Succeeded,
+                provider_reference: Some(msg_ref),
+                observed_effect: ObservedEffect::ReadItems { count: 1 },
+                safe_summary: "telegram.notify_owner: сообщение доставлено владельцу".to_string(),
+                retryability: Retryability::NonRetryable,
+                evidence: Vec::new(),
+            })
+        })
     }
 }
