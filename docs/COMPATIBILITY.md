@@ -68,3 +68,12 @@
 | :--- | :--- |
 | Источник IANA TimeZone Database на Windows | `jiff 0.2.1` (`tzdb-bundle-platform` по умолчанию) |
 | Проверенные часовые пояса и переходы DST | `Europe/Moscow`, `America/New_York` (DST gap + DST fold проверены в `stage6_telegram_and_jobs_tests`) |
+
+## 8. Аудиоустройства целевой машины (WASAPI / Windows 10) — Этап 7A
+
+| Параметр / Устройство | Значение |
+| :--- | :--- |
+| Аудио-бэкенд `cpal` | `Windows WASAPI (cpal 0.15.3)` |
+| Обнаруженные звуковые устройства (`win32_sounddevice`) | `High Definition Audio Device` (x2), `NVIDIA High Definition Audio` |
+| Согласование формата (`negotiate_input_format`) | `Native (44.1 / 48 kHz, 1–2 ch, F32/I16) -> Downmixer -> StatefulResampler16k (rubato 0.16.2) -> 16000 Hz mono f32` |
+| Кольцевой буфер `AudioHistory` | `30 с (480 000 отсчётов @ 16 кГц mono), pre-roll = 500 мс (8 000 отсчётов)` |

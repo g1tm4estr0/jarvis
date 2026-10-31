@@ -1,7 +1,7 @@
 <!-- docs/IMPLEMENTATION_STATUS.md -->
 # Статус реализации Jarvis (IMPLEMENTATION_STATUS)
 
-Обновлено: Этап 6.5A (`done-6.5a`).
+Обновлено: Этап 7A (`done-7a`).
 
 ## Готовность этапов (порядок §11 Ядра)
 
@@ -17,11 +17,8 @@
 | **4B** | `done` | `SsrfPolicy` + `SsrfGuard` + `SsrfSafeReqwestResolver`, `PublicWebFetcher`, 4-уровневый кэш `WebCacheStore`, `HtmlExtractor` на `scraper`, проверка ID цитат (`verify_citation_id`), экспорт `WebSourceSnapshotCandidate` и тесты `stage4b_web_fetcher_ssrf_cache_extractor_tests`. |
 | **5A** | `done` | Полный паспорт `SkillDescriptor` с `schemars`/`jsonschema`, статический реестр `SkillCatalog` с двухфазным поиском, базовый каталог v1 (`web.lookup`, `wiki.search`, `wiki.read`, `skills.search`, `jobs.list`, `telegram.notify_owner`), 10-шаговый `SkillExecutor`, `SkillExecutionResult` и тесты `stage5a_skills_catalog_and_executor_tests`. |
 | **5B** | `done` | Конечный автомат `OperationLifecycleState` (защита N4), `ApprovalPayload` + `ApprovalPreview` + `ApprovalManager` (одноразовый `nonce`, TTL, запрет голосового подтверждения для high-impact, `verify_post_approval_integrity`, N10), `ClaimVerifier`, `PublicationGate` (N11, N12, N13), лимиты `tool loop` и тесты `stage5b_approvals_verifier_gate_and_limits_tests`. |
-| **6** | `done` | Адаптер Telegram (`src/adapters/telegram/*`): long polling, `TelegramIdentityGuard`, `TelegramApprovalCallbackManager`, форматирование и чанкинг HTML, исполнение `telegram.notify_owner`. |
-| **6.5A** | `done` | Пункты 1–4 и 6 этапа 6.5: сервер `axum` на `127.0.0.1:8765` (`src/adapters/web_ui/*`), защита `Host`/`Origin`/`Sec-Fetch-Site`/локальный `data/ui_token`, поток WebSocket `{v:1, seq, type, data}` с ресинхронизацией через `GET /api/state`, генерация `docs/ui_protocol.json`, интеграция сайта в `ui/` (всегда доступная кнопка «Стоп», карточки подтверждений, источники, состояния голоса и режим `Training`) и тесты `stage6_5a_web_ui_and_security_tests`. |
-| **7A..12B** | `planned` | Голосовой конвейер (7A, 7B, 8, 9, 10), планировщик задач (11), Tauri-оверлей (6.5B), релизная стабилизация (12A, 12B). |
-
-## Что реально работает после Этапа 6.5A
-- Локальный веб-интерфейс в браузере на `http://127.0.0.1:8765`, работающий с тем же `CoreHandle` и `ApprovalManager`, что CLI и Telegram.
-- Полная защита loopback-интерфейса от DNS rebinding (`Host`), межсайтовых запросов (`Origin`, `Sec-Fetch-Site`), отсутствия/подмены `data/ui_token` (`401`) и повторного использования approval `nonce` (`409`).
-- Поток событий WebSocket с монотонным `seq`, фильтрацией `PartialTranscript` строго после wake, всегда активной кнопкой «Стоп» (`/api/cancel`) и автоматически генерируемой схемой `docs/ui_protocol.json`.
+| **6** | `done` | Планировщик `JobScheduler` на `jiff` с leases (`0004_jobs_and_telegram.sql`) и адаптер Telegram (`src/adapters/telegram/*`): long polling, `TelegramIdentityGuard`, `TelegramApprovalCallbackManager`, форматирование и чанкинг HTML, исполнение `telegram.notify_owner`. |
+| **6.5A** | `done` | Сервер `axum` на `127.0.0.1:8765` (`src/adapters/web_ui/*`), защита `Host`/`Origin`/`Sec-Fetch-Site`/локальный `data/ui_token`, поток WebSocket `{v:1, seq, type, data}` с ресинхронизацией через `GET /api/state`, генерация `docs/ui_protocol.json`, интеграция сайта в `ui/` и тесты `stage6_5a_web_ui_and_security_tests`. |
+| **6.5B** | `done` | Тонкий клиент `jarvis-overlay.exe` на Tauri v2 (`overlay/src-tauri/*`), pre-flight диагностика WebView2 и DWM прозрачности на Windows 10, управление `click-through` (`set_ignore_cursor_events`) и тесты `stage6_5b_overlay_integration_tests`. |
+| **7A** | `done` | Пункты 1–3 этапа 7 + Silero VAD (`src/voice/{mod,device,callback,dsp,history,vad}.rs`): согласование форматов `cpal` без требования нативных 16 кГц, детекция потери/смены устройства (`VoiceState::DeviceError`), RT-safe callback на `rtrb` (`OverflowPolicy::DropNewest`), `Downmixer` + `StatefulResampler16k` (`rubato`), 30-секундное кольцо `AudioHistory` с `pre-roll` и `StreamRangeCursor`, контракт `Vad` (`SherpaSileroVad` + `EnergyGateVad`), выписки `docs/api_notes/{sherpa-onnx,tract-onnx}.md` и тесты `stage7a_audio_pipeline_and_vad_tests`. |
+| **7B..12B** | `planned` | Wake-конвейер «Джарвис», `Training` и метрики FAR/FRR (7B), финальный STT и сборка голосового запроса (8), TTS и анти-эхо (9), AEC и barge-in (10), файловые/системные навыки (11), релизная стабилизация (12A, 12B). |

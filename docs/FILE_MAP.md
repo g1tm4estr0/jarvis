@@ -309,6 +309,94 @@
 - `overlay/ui/{index.html,overlay.css,overlay.js}` — фронтенд оверлея, статус: done.
 - `overlay/src-tauri/tests/overlay_preflight_and_state_tests.rs` — модульные тесты pre-flight диагностики, DWM fallback и `click-through`, статус: done.
 
+
+## Voice (Этап 7A — done)
+
+## src/voice/mod.rs — фасад подсистемы аудиовхода, конфигурации голоса, проверки `models/manifest.toml` и ошибок `VoiceError`, статус: done
+- `pub mod callback; pub mod device; pub mod dsp; pub mod history; pub mod vad;`
+- `pub const INTERNAL_SAMPLE_RATE: u32 = 16_000;`
+- `pub const INTERNAL_CHANNELS: u8 = 1;`
+- `pub const VAD_FRAME_SAMPLES: usize = 512;`
+- `pub const DEFAULT_HISTORY_DURATION_SECS: u32 = 30;`
+- `pub const DEFAULT_PRE_ROLL_MS: u32 = 500;`
+- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)] #[serde(deny_unknown_fields)] pub struct VoiceConfig { pub enabled: bool, pub preferred_input_device: Option<String>, pub callback_ring_capacity_samples: usize, pub dsp_chunk_frames: usize, pub history_duration_secs: u32, pub pre_roll_ms: u32, pub device_loss_timeout_ms: u64, pub models_manifest_path: PathBuf, #[serde(default)] pub vad: SileroVadConfig }`
+  - `pub fn validate(&self) -> Result<(), String>`
+  - `pub fn history_capacity_samples(&self) -> usize`
+  - `pub fn pre_roll_samples(&self) -> usize`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct ModelArtifactEntry { pub path: PathBuf, pub sha256: String, #[serde(default)] pub license: Option<String>, #[serde(default)] pub personal_use_only: bool }`
+- `#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct ModelsManifest { #[serde(default)] pub models: BTreeMap<String, ModelArtifactEntry> }`
+  - `pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, VoiceError>`
+  - `pub fn verify_model(&self, key: &str) -> Result<PathBuf, VoiceError>`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)] pub struct AudioPipelineMetrics { pub callback_invocations: u64, pub captured_frames: u64, pub dropped_samples: u64, pub overrun_events: u64, pub sequence_number: u64, pub stream_errors: u64, pub produced_16k_samples: u64, pub history_latest_sample_index: u64, pub history_wraparound_count: u64 }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Error)] pub enum VoiceError { NoInputDevice(String), PreferredDeviceNotFound(String), FormatNegotiationFailed { device: String, reason: String }, StreamError { device: String, reason: String }, DeviceLost { elapsed_ms: u64 }, Resampler(String), InvalidHistoryRange { start_sample: u64, end_sample: u64, reason: String }, HistoryRangeOverwritten { requested_start: u64, requested_end: u64, oldest_available: u64 }, Vad(String), ManifestIo { path: String, reason: String }, ManifestParse { path: String, reason: String }, ModelNotConfigured { model_key: String }, ModelFileMissing { model_key: String, path: String, reason: String }, ModelChecksumMismatch { model_key: String, path: String, expected: String, actual: String } }`
+
+## src/voice/device.rs — согласование формата аудиоустройства (`cpal`), отслеживание отключения/смены микрофона и генерация отчёта совместимости, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct SupportedFormatDescriptor { pub channels: u16, pub min_sample_rate: u32, pub max_sample_rate: u32, pub sample_format: AudioFormat }` (`pub fn supports_rate(&self, rate: u32) -> bool`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct AudioDeviceReport { pub name: String, pub is_default: bool, pub default_format: Option<NegotiatedAudioFormat>, pub supported_formats: Vec<SupportedFormatDescriptor> }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct NegotiatedAudioFormat { pub device_name: String, pub sample_rate: u32, pub channels: u16, pub sample_format: AudioFormat, pub requires_downmix: bool, pub requires_resample: bool }` (`pub fn to_voice_meta(&self) -> VoiceMeta`, `pub fn to_cpal_stream_config(&self) -> cpal::StreamConfig`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum DeviceStatus { Connected { device_name: String, sample_rate: u32, channels: u16 }, Disconnected { last_device_name: Option<String>, reason: String }, Switched { previous_device: String, new_device: String, new_sample_rate: u32, new_channels: u16 } }`
+- `#[derive(Debug, Clone)] pub struct DeviceLossDetector`
+  - `pub fn new(timeout_ms: u64) -> Self`
+  - `pub fn is_in_error_state(&self) -> bool`
+  - `pub fn active_device(&self) -> Option<&str>`
+  - `pub fn on_device_connected(&mut self, negotiated: &NegotiatedAudioFormat) -> DeviceStatus`
+  - `pub fn check_health(&mut self, last_callback_ns: u64, now_ns: u64, stream_errors: u64) -> Option<(DeviceStatus, UiEvent)>`
+- `pub fn negotiate_input_format_from_list(device_name: &str, default_candidate: Option<(u32, u16, AudioFormat)>, supported: &[SupportedFormatDescriptor]) -> Result<NegotiatedAudioFormat, VoiceError>`
+- `pub fn enumerate_input_devices() -> Result<Vec<AudioDeviceReport>, VoiceError>`
+- `pub fn negotiate_input_format(preferred_device_name: Option<&str>) -> Result<(cpal::Device, NegotiatedAudioFormat), VoiceError>`
+- `pub fn format_devices_compatibility_section(reports: &[AudioDeviceReport]) -> String`
+
+## src/voice/callback.rs — RT-safe аудиоколбэк и lock-free SPSC мост на базе `rtrb::RingBuffer<f32>`, статус: done
+- Владеет SPSC-каналом `rtrb::RingBuffer<f32>` (ёмкость `callback_ring_capacity_samples`, по умолчанию `96_000` сэмплов, выровнена по `channels`).
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum OverflowPolicy { DropNewest }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)] pub struct CallbackTelemetrySnapshot { pub callback_invocations: u64, pub captured_frames: u64, pub captured_samples: u64, pub dropped_samples: u64, pub overrun_events: u64, pub sequence_number: u64, pub last_callback_timestamp_ns: u64, pub stream_errors: u64 }`
+- `#[derive(Debug, Default)] pub struct CallbackTelemetry` (`pub fn new() -> Arc<Self>`, `pub fn record_callback(&self, written_samples: usize, dropped_samples: usize, channels: usize, timestamp_ns: u64)`, `pub fn record_stream_error(&self)`, `pub fn snapshot(&self) -> CallbackTelemetrySnapshot`)
+- `pub struct SpscAudioProducer` (`pub fn channels(&self) -> usize`, `pub fn policy(&self) -> OverflowPolicy`, `pub fn telemetry(&self) -> &Arc<CallbackTelemetry>`, `pub fn available_slots(&self) -> usize`)
+- `pub struct SpscAudioConsumer` (`pub fn channels(&self) -> usize`, `pub fn telemetry(&self) -> &Arc<CallbackTelemetry>`, `pub fn available_samples(&self) -> usize`, `pub fn pop_into_slice(&mut self, out: &mut [f32]) -> usize`)
+- `pub struct SpscAudioBridge` (`pub fn new(capacity_samples: usize, channels: u16, policy: OverflowPolicy) -> (SpscAudioProducer, SpscAudioConsumer, Arc<CallbackTelemetry>)`)
+- `pub fn process_callback_f32(producer: &mut SpscAudioProducer, input: &[f32], timestamp_ns: u64) -> (usize, usize)`
+- `pub fn process_callback_i16(producer: &mut SpscAudioProducer, input: &[i16], timestamp_ns: u64) -> (usize, usize)`
+- `pub fn process_callback_u16(producer: &mut SpscAudioProducer, input: &[u16], timestamp_ns: u64) -> (usize, usize)`
+
+## src/voice/dsp.rs — `Downmixer`, `StatefulResampler16k` (`rubato`) и `AudioDspProcessor` с монотонным `sample_index`, статус: done
+- `#[derive(Debug, Clone, PartialEq)] pub struct AudioDspChunk { pub start_sample_index: u64, pub end_sample_index: u64, pub source_sequence_number: u64, pub samples: Vec<f32> }` (`pub fn len(&self) -> usize`, `pub fn is_empty(&self) -> bool`)
+- `#[derive(Debug, Clone, Serialize, Deserialize)] pub struct Downmixer` (`pub fn new(channels: u16) -> Self`, `pub fn channels(&self) -> usize`, `pub fn downmix_into(&self, interleaved_input: &[f32], mono_out: &mut Vec<f32>)`)
+- `pub struct StatefulResampler16k`
+  - `pub fn new_with_target(input_sample_rate: u32, target_sample_rate: u32, chunk_size_in: usize) -> Result<Self, VoiceError>`
+  - `pub fn new(input_sample_rate: u32, chunk_size_in: usize) -> Result<Self, VoiceError>`
+  - `pub fn input_sample_rate(&self) -> u32`, `pub fn output_sample_rate(&self) -> u32`, `pub fn is_passthrough(&self) -> bool`
+  - `pub fn reset(&mut self)`
+  - `pub fn process_mono_into(&mut self, mono_input: &[f32], out_16k: &mut Vec<f32>) -> Result<usize, VoiceError>`
+- `pub struct AudioDspProcessor`
+  - `pub fn new(input_sample_rate: u32, input_channels: u16, dsp_chunk_frames: usize) -> Result<Self, VoiceError>`
+  - `pub fn next_sample_index(&self) -> u64`
+  - `pub fn process_interleaved_slice(&mut self, interleaved: &[f32], sequence_number: u64) -> Result<Option<AudioDspChunk>, VoiceError>`
+  - `pub fn poll_from_consumer(&mut self, consumer: &mut SpscAudioConsumer) -> Result<Option<AudioDspChunk>, VoiceError>`
+  - `pub fn reset_filter_state(&mut self)`
+
+## src/voice/history.rs — 30-секундный кольцевой буфер `AudioHistory` (16 кГц mono) с `pre-roll`, `WakeAnchor` и `StreamRangeCursor`, статус: done
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct WakeAnchor { pub voice_session: VoiceSessionId, pub pre_roll_start_sample: u64, pub wake_start_sample: u64, pub wake_end_sample: u64, pub detected_at: jiff::Timestamp }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ExtractedAudioRange { pub start_sample_index: u64, pub end_sample_index: u64, pub sample_count: usize, pub crossed_wraparound_boundary: bool }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct StreamRangeCursor` (`pub fn new(start_sample: u64, end_sample_limit: Option<u64>) -> Self`, `pub fn next_sample_to_read(&self) -> u64`, `pub fn end_sample_limit(&self) -> Option<u64>`)
+- `pub struct AudioHistory`
+  - `pub fn new(capacity_samples: usize, pre_roll_samples: usize) -> Result<Self, VoiceError>`
+  - `pub fn from_durations(duration_secs: u32, pre_roll_ms: u32) -> Result<Self, VoiceError>`
+  - `pub fn capacity_samples(&self) -> usize`, `pub fn pre_roll_samples(&self) -> usize`, `pub fn latest_sample_index(&self) -> u64`, `pub fn oldest_available_sample_index(&self) -> u64`, `pub fn available_samples_count(&self) -> usize`, `pub fn wraparound_count(&self) -> u64`, `pub fn last_wake_anchor(&self) -> Option<&WakeAnchor>`
+  - `pub fn push_samples(&mut self, samples: &[f32], expected_start_sample: Option<u64>) -> Result<(u64, u64), VoiceError>`
+  - `pub fn record_wake_event(&mut self, voice_session: VoiceSessionId, wake_start_sample: u64, wake_end_sample: u64, detected_at: jiff::Timestamp) -> Result<WakeAnchor, VoiceError>`
+  - `pub fn extract_exact_range(&self, start_sample: u64, end_sample: u64, out: &mut Vec<f32>) -> Result<ExtractedAudioRange, VoiceError>`
+  - `pub fn read_next_for_cursor(&self, cursor: &mut StreamRangeCursor, max_samples: usize, out: &mut Vec<f32>) -> Result<ExtractedAudioRange, VoiceError>`
+  - `pub fn clear(&mut self)`
+
+## src/voice/vad.rs — трейт `voice::Vad`, `SherpaSileroVad` (feature `voice`), тестовый `EnergyGateVad` и `VoiceStateTracker`, статус: done
+- `pub const MANIFEST_KEY_SILERO_VAD: &str = "silero_vad";`
+- `#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)] #[serde(deny_unknown_fields)] pub struct SileroVadConfig { pub model_manifest_key: String, pub threshold: f32, pub min_silence_duration_secs: f32, pub min_speech_duration_secs: f32, pub max_speech_duration_secs: f32, pub window_size_samples: usize, pub buffer_size_secs: f32, pub num_threads: u8 }` (`pub fn validate(&self) -> Result<(), String>`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum VadEvent { Silence { frame_end_sample: u64 }, SpeechStart { speech_start_sample: u64, frame_end_sample: u64 }, SpeechContinue { speech_start_sample: u64, frame_end_sample: u64 }, SpeechEnd { speech_start_sample: u64, speech_end_sample: u64 } }` (`pub fn is_speech_active(&self) -> bool`)
+- `pub trait Vad: Send { fn accept(&mut self, frame_16k: &[f32], frame_start_sample: u64) -> Result<VadEvent, VoiceError>; fn reset(&mut self); fn is_in_speech(&self) -> bool; }`
+- `pub struct SherpaSileroVad` (feature `voice`; `pub fn from_manifest(config: &SileroVadConfig, manifest: &ModelsManifest) -> Result<Self, VoiceError>`)
+- `#[derive(Debug, Clone)] pub struct EnergyGateVad` (`pub fn new_test_double(rms_threshold: f32, min_speech_frames: u32, min_silence_frames: u32) -> Self`, `pub fn compute_rms(samples: &[f32]) -> f32`)
+- `#[derive(Debug, Clone)] pub struct VoiceStateTracker` (`pub fn new(initial: VoiceState) -> Self`, `pub fn state(&self) -> VoiceState`, `pub fn on_vad_event(&mut self, event: &VadEvent) -> Option<UiEvent>`, `pub fn transition_to(&mut self, next: VoiceState) -> Option<UiEvent>`)
+
 ## Тесты и бенчмарки
 - `tests/llm_stream_tests.rs`, `tests/stage1a_core_and_storage_tests.rs`, `tests/stage1b_control_loop_tests.rs`, `tests/stage2a_wiki_core_tests.rs`, `tests/stage2b_wiki_llm_sync_tests.rs`, `tests/stage3_retrieval_and_budget_tests.rs`, `tests/stage4a_web_lookup_snippet_tests.rs`, `tests/stage4b_web_fetcher_ssrf_cache_extractor_tests.rs`, `tests/stage5a_skills_catalog_and_executor_tests.rs`, `tests/stage5b_approvals_verifier_gate_and_limits_tests.rs`, `tests/stage6_telegram_and_jobs_tests.rs`, `tests/stage6_5a_web_ui_and_security_tests.rs`, `tests/stage6_5b_overlay_integration_tests.rs` — done.
 - `benches/wiki_retrieval_bench.rs` — done.

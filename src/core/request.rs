@@ -122,10 +122,14 @@ impl Priority {
     }
 }
 
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioFormat {
-    Pcm16le,
-    F32le,
+    Pcm16Le,
+    F32Le,
+    F32,
+    I16,
+    U16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

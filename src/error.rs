@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::adapters::telegram::TelegramError;
 use crate::jobs::types::JobError;
+use crate::voice::VoiceError;
 use crate::web::types::WebError;
 
 #[derive(Debug, Error)]
@@ -120,6 +121,8 @@ pub enum AppError {
     Job(#[from] JobError),
     #[error(transparent)]
     Telegram(#[from] TelegramError),
+    #[error(transparent)]
+    Voice(#[from] VoiceError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
