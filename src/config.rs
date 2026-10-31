@@ -8,6 +8,7 @@ use crate::adapters::web_ui::WebUiConfig;
 use crate::error::ConfigError;
 use crate::jobs::types::JobsConfig;
 use crate::web::types::WebConfig;
+use crate::voice::VoiceConfig;
 use crate::wiki::WikiConfig;
 
 pub const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
@@ -40,6 +41,8 @@ pub struct AppConfig {
     pub telegram: TelegramConfig,
     #[serde(default)]
     pub web_ui: WebUiConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -455,6 +458,12 @@ impl AppConfig {
                 field: "web_ui.*",
                 reason,
             })?;
+        self.voice
+            .validate()
+            .map_err(|reason| ConfigError::Validation {
+                field: "voice.*",
+                reason,
+            })?;
 
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
@@ -589,6 +598,7 @@ mod tests {
             jobs: JobsConfig::default(),
             telegram: TelegramConfig::default(),
             web_ui: WebUiConfig::default(),
+            voice: VoiceConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),

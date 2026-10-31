@@ -9,5 +9,6 @@ pub mod security;
 pub mod skills;
 pub mod storage;
 pub mod telemetry;
+pub mod voice;
 pub mod web;
 pub mod wiki;
