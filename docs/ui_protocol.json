@@ -1,0 +1,836 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "UiProtocolSchema",
+  "description": "Корневой тип для генерации `docs/ui_protocol.json` через `schemars`.",
+  "type": "object",
+  "required": [
+    "post_approval_request",
+    "post_approval_response",
+    "post_cancel_request",
+    "post_cancel_response",
+    "post_message_request",
+    "post_message_response",
+    "post_training_mode_request",
+    "state_response",
+    "ws_envelope"
+  ],
+  "properties": {
+    "post_approval_request": {
+      "$ref": "#/definitions/PostApprovalRequest"
+    },
+    "post_approval_response": {
+      "$ref": "#/definitions/PostApprovalResponse"
+    },
+    "post_cancel_request": {
+      "$ref": "#/definitions/PostCancelRequest"
+    },
+    "post_cancel_response": {
+      "$ref": "#/definitions/PostCancelResponse"
+    },
+    "post_message_request": {
+      "$ref": "#/definitions/PostMessageRequest"
+    },
+    "post_message_response": {
+      "$ref": "#/definitions/PostMessageResponse"
+    },
+    "post_training_mode_request": {
+      "$ref": "#/definitions/PostTrainingModeRequest"
+    },
+    "state_response": {
+      "$ref": "#/definitions/ApiStateResponse"
+    },
+    "ws_envelope": {
+      "$ref": "#/definitions/WsEventEnvelope"
+    }
+  },
+  "definitions": {
+    "ApiStateResponse": {
+      "description": "Ответ `GET /api/state` (п. 2 `6.5.md`).",
+      "type": "object",
+      "required": [
+        "jobs",
+        "pending_approvals",
+        "seq",
+        "services",
+        "training_mode_active",
+        "v",
+        "voice_state",
+        "voice_state_updated_at"
+      ],
+      "properties": {
+        "active_request": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UiActiveRequestDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UiJobSummaryDto"
+          }
+        },
+        "last_wake": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UiWakeIndicatorDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "partial_transcript": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pending_approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UiApprovalCardDto"
+          }
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UiServiceStatusDto"
+          }
+        },
+        "training_mode_active": {
+          "type": "boolean"
+        },
+        "v": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "voice_state": {
+          "type": "string"
+        },
+        "voice_state_updated_at": {
+          "type": "string"
+        }
+      }
+    },
+    "ApprovalPreview": {
+      "description": "Реальные параметры операции, которые видит владелец в карточке подтверждения (п. 5 `5.md`).",
+      "type": "object",
+      "required": [
+        "effect_summary"
+      ],
+      "properties": {
+        "diff_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effect_summary": {
+          "type": "string"
+        },
+        "recipient": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scheduled_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ApprovalVote": {
+      "description": "Решение владельца по запросу подтверждения (Ядро §6).",
+      "type": "string",
+      "enum": [
+        "Approve",
+        "Reject"
+      ]
+    },
+    "PostApprovalRequest": {
+      "type": "object",
+      "required": [
+        "nonce",
+        "operation_id",
+        "vote"
+      ],
+      "properties": {
+        "nonce": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "vote": {
+          "$ref": "#/definitions/ApprovalVote"
+        }
+      }
+    },
+    "PostApprovalResponse": {
+      "type": "object",
+      "required": [
+        "accepted",
+        "operation_id",
+        "vote"
+      ],
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "vote": {
+          "$ref": "#/definitions/ApprovalVote"
+        }
+      }
+    },
+    "PostCancelRequest": {
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PostCancelResponse": {
+      "type": "object",
+      "required": [
+        "cancelled",
+        "target"
+      ],
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        }
+      }
+    },
+    "PostMessageRequest": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "session_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "PostMessageResponse": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "state"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "PostTrainingModeRequest": {
+      "type": "object",
+      "required": [
+        "active"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SpeechPolicy": {
+      "description": "Политика озвучивания и отображения сегмента ответа (Ядро §6).",
+      "type": "string",
+      "enum": [
+        "LowRiskStreaming",
+        "VerifyBeforeSpeak",
+        "TextOnly"
+      ]
+    },
+    "UiActiveRequestDto": {
+      "type": "object",
+      "required": [
+        "accumulated_response",
+        "channel",
+        "request_id",
+        "sources",
+        "state"
+      ],
+      "properties": {
+        "accumulated_response": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UiSourceCitationDto"
+          }
+        },
+        "speech_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SpeechPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "user_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verification_state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/VerificationState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "UiApprovalCardDto": {
+      "type": "object",
+      "required": [
+        "expires_at",
+        "nonce",
+        "operation_id",
+        "preview",
+        "summary",
+        "tool_id",
+        "tool_version"
+      ],
+      "properties": {
+        "expires_at": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "preview": {
+          "$ref": "#/definitions/ApprovalPreview"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "tool_id": {
+          "type": "string"
+        },
+        "tool_version": {
+          "type": "string"
+        }
+      }
+    },
+    "UiJobSummaryDto": {
+      "type": "object",
+      "required": [
+        "detail",
+        "job_id",
+        "progress_percent",
+        "status",
+        "title"
+      ],
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "progress_percent": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "status": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "UiResponseSegmentDto": {
+      "type": "object",
+      "required": [
+        "generation",
+        "request",
+        "sequence",
+        "speech_policy",
+        "text",
+        "verification_state"
+      ],
+      "properties": {
+        "generation": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "sources": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UiSourceCitationDto"
+          }
+        },
+        "speech_policy": {
+          "$ref": "#/definitions/SpeechPolicy"
+        },
+        "text": {
+          "type": "string"
+        },
+        "verification_state": {
+          "$ref": "#/definitions/VerificationState"
+        }
+      }
+    },
+    "UiServiceStatusDto": {
+      "type": "object",
+      "required": [
+        "detail",
+        "name",
+        "online"
+      ],
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UiSourceCitationDto": {
+      "description": "Источник ответа для отображения в UI (п. 4 `6.5.md`).",
+      "type": "object",
+      "required": [
+        "final_url",
+        "note",
+        "snippet_only",
+        "source_id"
+      ],
+      "properties": {
+        "fetched_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "final_url": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "snippet_only": {
+          "type": "boolean"
+        },
+        "source_id": {
+          "type": "string"
+        }
+      }
+    },
+    "UiWakeIndicatorDto": {
+      "type": "object",
+      "required": [
+        "detected_at",
+        "source",
+        "voice_session"
+      ],
+      "properties": {
+        "detected_at": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "voice_session": {
+          "type": "string"
+        }
+      }
+    },
+    "VerificationState": {
+      "description": "Ось верификации утверждений (Ядро §6; Supported назначается только кодом по проверенному основанию).",
+      "type": "string",
+      "enum": [
+        "Unverified",
+        "Assumption",
+        "Supported",
+        "Disputed"
+      ]
+    },
+    "WsEventEnvelope": {
+      "description": "Единая обёртка сообщения WebSocket (п. 2 `6.5.md`): `{ \"v\": 1, \"seq\": <u64>, \"type\": \"<snake_case>\", \"data\": { ... } }`.",
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "at",
+                "state"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "voice_state"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "source",
+                "voice_session"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "voice_session": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "wake_detected"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "revision",
+                "text",
+                "voice_session"
+              ],
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0.0
+                },
+                "text": {
+                  "type": "string"
+                },
+                "voice_session": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "partial_transcript"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "channel",
+                "request"
+              ],
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "request": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "request_accepted"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "request",
+                "state"
+              ],
+              "properties": {
+                "request": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "request_state"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/UiResponseSegmentDto"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "response_segment"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "operation",
+                "summary"
+              ],
+              "properties": {
+                "card": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/UiApprovalCardDto"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "operation": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "approval_requested"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "operation",
+                "outcome"
+              ],
+              "properties": {
+                "operation": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "operation_result"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "data",
+            "type"
+          ],
+          "properties": {
+            "data": {
+              "type": "object",
+              "required": [
+                "level",
+                "message"
+              ],
+              "properties": {
+                "level": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "system"
+              ]
+            }
+          }
+        }
+      ],
+      "required": [
+        "seq",
+        "v"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "v": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}
