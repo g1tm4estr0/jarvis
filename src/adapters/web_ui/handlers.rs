@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,8 +22,8 @@ use crate::adapters::web_ui::protocol::{
     PostMessageRequest, PostMessageResponse, PostTrainingModeRequest,
 };
 use crate::adapters::web_ui::security::{
-    inject_bootstrap_token_into_html, verify_host_header, verify_origin_header,
-    verify_same_origin_navigation, verify_ui_token,
+    inject_bootstrap_token_into_html, is_tauri_overlay_origin, verify_host_header,
+    verify_origin_header, verify_same_origin_navigation, verify_ui_token,
 };
 use crate::adapters::web_ui::state::WebUiRuntimeState;
 use crate::adapters::web_ui::WebUiError;
@@ -78,6 +78,26 @@ async fn enforce_host_and_security_headers(
     if let Err(err) = verify_host_header(req.headers(), state.security().port) {
         return map_security_error(err);
     }
+
+    let maybe_tauri_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|o| is_tauri_overlay_origin(o))
+        .map(str::to_string);
+
+    // Обработка preflight OPTIONS строго для локального окна Tauri v2 (`tauri.localhost`),
+    // чтобы чужие сайты в браузере по-прежнему не получали никаких CORS-заголовков (п. 3 `6.5.md`).
+    if req.method() == Method::OPTIONS {
+        if let Some(ref origin) = maybe_tauri_origin {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            attach_tauri_overlay_headers(resp.headers_mut(), origin);
+            return resp;
+        }
+        return map_security_error(WebUiError::ForbiddenOrigin);
+    }
+
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -88,7 +108,24 @@ async fn enforce_host_and_security_headers(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Some(ref origin) = maybe_tauri_origin {
+        attach_tauri_overlay_headers(headers, origin);
+    }
     response
+}
+
+fn attach_tauri_overlay_headers(headers: &mut HeaderMap, tauri_origin: &str) {
+    if let Ok(val) = HeaderValue::from_str(tauri_origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, x-ui-token, authorization"),
+    );
 }
 
 async fn handle_index_html(
@@ -218,7 +255,6 @@ async fn handle_post_cancel(
         )
     };
 
-    // Неблокирующий control-путь отмены (Ядро §6, п. 2 и п. 4 `6.5.md`)
     state.core().cancel(target);
 
     (
@@ -331,7 +367,6 @@ async fn run_ws_client_loop(mut socket: WebSocket, state: Arc<WebUiRuntimeState>
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // П. 2 `6.5.md`: после Lagged клиент запрашивает /api/state и продолжает с нового seq.
                         let _ = state.ingest_ui_event(UiEvent::System {
                             level: SystemLevel::Warn,
                             message: format!("ws_lagged:{skipped}"),

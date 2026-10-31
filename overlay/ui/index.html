@@ -1,0 +1,68 @@
+<!-- overlay/ui/index.html -->
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="jarvis-ui-token" content="" />
+  <title>Jarvis Overlay</title>
+  <link rel="stylesheet" href="./overlay.css" />
+</head>
+<body class="overlay-root state-Standby" id="overlay-body">
+  <div class="hud-card" id="hud-card">
+    <header class="hud-header" id="hud-drag-handle" data-tauri-drag-region title="Перетащите окно мышью (в интерактивном режиме Alt+J)">
+      <div class="voice-indicator" data-tauri-drag-region>
+        <span class="pulse-dot" id="pulse-dot"></span>
+        <span class="voice-label" id="voice-label" data-tauri-drag-region>Standby</span>
+      </div>
+      <div class="hud-actions">
+        <button type="button" class="click-mode-badge" id="click-mode-badge" title="Alt+J (или F8) — переключить Сквозной / Интерактивный режим">
+          Сквозной (Alt+J)
+        </button>
+        <button type="button" class="btn-icon" id="btn-collapse" title="Свернуть / развернуть панель">
+          –
+        </button>
+        <button type="button" class="btn-stop" id="btn-stop" title="Немедленно остановить запрос или озвучку">
+          ■ Стоп
+        </button>
+      </div>
+    </header>
+
+    <div id="hud-collapsible-body" class="hud-body">
+      <div class="connection-banner hidden" id="connection-banner" role="status">
+        <span id="connection-text">Нет связи с jarvis.exe — переподключение…</span>
+        <button type="button" class="btn-retry" id="btn-retry">Повторить</button>
+      </div>
+
+      <form class="quick-ask-form hidden" id="quick-ask-form">
+        <input
+          type="text"
+          class="quick-ask-input"
+          id="quick-ask-input"
+          placeholder="Быстрый вопрос Jarvis… (Enter)"
+          autocomplete="off"
+        />
+        <button type="submit" class="btn-send">→</button>
+      </form>
+
+      <section class="partial-box hidden" id="partial-box">
+        <div class="section-caption" id="wake-caption">Слушаю («Джарвис»)</div>
+        <div class="partial-text" id="partial-text"></div>
+      </section>
+
+      <section class="response-box hidden" id="response-box">
+        <div class="response-meta">
+          <span class="verification-badge" id="verification-badge">Unverified</span>
+          <span class="request-state-label" id="request-state-label"></span>
+        </div>
+        <div class="response-text" id="response-text"></div>
+        <ul class="sources-list" id="sources-list"></ul>
+      </section>
+
+      <section class="approvals-container" id="approvals-container"></section>
+    </div>
+  </div>
+
+  <script type="module" src="./overlay.js"></script>
+</body>
+</html>

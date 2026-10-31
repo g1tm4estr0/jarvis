@@ -38,6 +38,7 @@ pub struct AppConfig {
     pub jobs: JobsConfig,
     #[serde(default)]
     pub telegram: TelegramConfig,
+    #[serde(default)]
     pub web_ui: WebUiConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,

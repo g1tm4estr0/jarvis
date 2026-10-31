@@ -1,6 +1,6 @@
 # Cargo.toml
 [workspace]
-members = ["."]
+members = [".","overlay/src-tauri"]
 exclude = ["tools/dep_probe", "overlay/src-tauri"]
 resolver = "2"
 

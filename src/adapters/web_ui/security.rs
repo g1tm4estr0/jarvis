@@ -8,6 +8,8 @@ use crate::adapters::web_ui::WebUiError;
 
 pub const HEADER_UI_TOKEN: &str = "x-ui-token";
 pub const HEADER_SEC_FETCH_SITE: &str = "sec-fetch-site";
+pub const HEADER_SEC_FETCH_MODE: &str = "sec-fetch-mode";
+pub const HEADER_SEC_FETCH_USER: &str = "sec-fetch-user";
 const MIN_TOKEN_LEN: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -118,8 +120,16 @@ pub fn verify_host_header(headers: &HeaderMap, expected_port: u16) -> Result<(),
     }
 }
 
-/// Защита `POST /api/*` и `GET /ws` от межсайтовых обращений (п. 3 `6.5.md`):
-/// разрешены только `http://127.0.0.1:<port>` и `http://localhost:<port>`.
+/// Проверяет, принадлежит ли `Origin` локальному окну Tauri v2 (`jarvis-overlay.exe`).
+pub fn is_tauri_overlay_origin(origin: &str) -> bool {
+    origin.eq_ignore_ascii_case("http://tauri.localhost")
+        || origin.eq_ignore_ascii_case("https://tauri.localhost")
+        || origin.eq_ignore_ascii_case("tauri://localhost")
+}
+
+/// Защита `POST /api/*` и `GET /ws` от межсайтовых обращений (п. 3 и п. 5 `6.5.md`):
+/// разрешены только `http://127.0.0.1:<port>`, `http://localhost:<port>`
+/// и встроенный Origin Tauri v2 (`http://tauri.localhost` / `https://tauri.localhost` / `tauri://localhost`).
 pub fn verify_origin_header(headers: &HeaderMap, expected_port: u16) -> Result<(), WebUiError> {
     let raw_origin = headers
         .get(header::ORIGIN)
@@ -132,6 +142,7 @@ pub fn verify_origin_header(headers: &HeaderMap, expected_port: u16) -> Result<(
 
     if raw_origin.eq_ignore_ascii_case(&expected_ip_origin)
         || raw_origin.eq_ignore_ascii_case(&expected_localhost_origin)
+        || is_tauri_overlay_origin(raw_origin)
     {
         Ok(())
     } else {
@@ -139,7 +150,8 @@ pub fn verify_origin_header(headers: &HeaderMap, expected_port: u16) -> Result<(
     }
 }
 
-/// Проверяет, что навигационный запрос за главной страницей не инициирован чужим сайтом (`Sec-Fetch-Site: cross-site`).
+/// Проверяет, что запрос за главной страницей (`GET /`) не является фоновым `fetch` со стороннего сайта.
+/// Разрешает прямую навигацию пользователя в браузере (`same-origin`, `same-site`, `none`, либо `Sec-Fetch-Mode: navigate` + `Sec-Fetch-User: ?1`).
 pub fn verify_same_origin_navigation(
     headers: &HeaderMap,
     expected_port: u16,
@@ -150,7 +162,22 @@ pub fn verify_same_origin_navigation(
         .and_then(|v| v.to_str().ok())
     {
         let normalized = sec_site.trim().to_ascii_lowercase();
-        if normalized != "same-origin" && normalized != "none" {
+        let is_user_top_navigation = headers
+            .get(HEADER_SEC_FETCH_MODE)
+            .and_then(|v| v.to_str().ok())
+            .map(|m| m.trim().eq_ignore_ascii_case("navigate"))
+            .unwrap_or(false)
+            && headers
+                .get(HEADER_SEC_FETCH_USER)
+                .and_then(|v| v.to_str().ok())
+                .map(|u| u.trim() == "?1")
+                .unwrap_or(false);
+
+        if normalized != "same-origin"
+            && normalized != "same-site"
+            && normalized != "none"
+            && !is_user_top_navigation
+        {
             return Err(WebUiError::ForbiddenOrigin);
         }
     }

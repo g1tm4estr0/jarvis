@@ -32,7 +32,7 @@ use crate::telemetry::metrics::{sample_current_process_rss_bytes, sample_gpu_vra
 
 
 #[derive(Debug, Parser)]
-#[command(name = "jarvis", version, about = "Jarvis local assistant CLI (Stage 1B)")]
+#[command(name = "jarvis", version, about = "Jarvis local assistant CLI & Web UI server")]
 pub struct CliArgs {
     /// Явный путь к конфигурационному файлу TOML
     #[arg(short, long, global = true)]
@@ -43,7 +43,7 @@ pub struct CliArgs {
     pub secrets: Option<PathBuf>,
 
     #[command(subcommand)]
-    pub command: CliCommand,
+    pub command: Option<CliCommand>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -52,6 +52,8 @@ pub enum CliCommand {
     Config,
     /// Диагностика окружения и совместимости llama-server (docs/COMPATIBILITY.md)
     Doctor,
+    /// Запустить локальный сервер Jarvis (Web UI 127.0.0.1:8765, WebSocket и фоновые службы)
+    Serve,
     /// Отправить текстовый запрос к Qwen через llama-server
     Ask {
         /// Текст запроса
@@ -69,8 +71,9 @@ pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
     let loaded = AppConfig::load(args.config.as_deref(), args.secrets.as_deref())?;
     let _telemetry_guard = init_telemetry(&loaded.app.telemetry)?;
 
-    match args.command {
+    match args.command.unwrap_or(CliCommand::Serve) {
         CliCommand::Config => run_config_cmd(&loaded),
+        CliCommand::Serve => run_serve_cmd(&loaded).await,
         CliCommand::Ask {
             prompt,
             no_think,
@@ -79,7 +82,6 @@ pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
         CliCommand::Doctor => run_doctor_cmd(&loaded).await,
     }
 }
-
 fn run_config_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
     let toml_str = loaded
         .app
@@ -87,6 +89,88 @@ fn run_config_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     println!("# Effective non-secret configuration (from {})", loaded.config_path.display());
     println!("{toml_str}");
+    Ok(())
+}
+
+async fn run_serve_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
+    use crate::adapters::web_ui::state::ServiceHealthSnapshot;
+    use crate::adapters::web_ui::WebUiAdapter;
+
+    let client = LlamaHttpClient::with_api_key(
+        loaded.app.llm.clone(),
+        loaded.secrets.llm_api_key.clone(),
+    )?;
+    let profile = if loaded.app.llm.profile.eq_ignore_ascii_case("B") {
+        SlotProfile::ProfileB
+    } else {
+        SlotProfile::ProfileA
+    };
+    let scheduler = Arc::new(LlmScheduler::with_llama_client(
+        client.clone(),
+        &loaded.app.limits,
+        profile,
+    ));
+    let storage = StorageDb::open(loaded.app.storage.clone())?;
+    let cpu_pool = CpuPool::new(loaded.app.cpu_pool.clone())?;
+    let request_timeout = Duration::from_millis(loaded.app.llm.overall_timeout_ms);
+
+    let core = CoreHandle::new(
+        scheduler,
+        storage,
+        cpu_pool,
+        loaded.app.limits.clone(),
+        request_timeout,
+    );
+    core.register_skill(Arc::new(EchoReadOnlyTestSkill::new()));
+
+    let mut web_cfg = loaded.app.web_ui.clone();
+    web_cfg.enabled = true;
+    // Если собранный фронтенд лежит в `ui/dist`, автоматически раздаём `ui/dist`
+    if web_cfg.static_dir == Path::new("ui") && Path::new("ui/dist/index.html").exists() {
+        web_cfg.static_dir = PathBuf::from("ui/dist");
+    }
+
+    let adapter = WebUiAdapter::new(web_cfg.clone(), core.clone())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+    let llama_ok = get_json_or_text(&client, "/health")
+        .await
+        .map(|(code, _)| code == 200)
+        .unwrap_or(false);
+    adapter.state().set_service_health(ServiceHealthSnapshot {
+        llama_online: llama_ok,
+        llama_detail: loaded.app.llm.base_url.clone(),
+        searxng_online: false,
+        searxng_detail: loaded.app.web.searxng.base_url.clone(),
+        telegram_online: loaded.app.telegram.enabled,
+        telegram_detail: if loaded.app.telegram.enabled {
+            "enabled".to_string()
+        } else {
+            "disabled".to_string()
+        },
+    });
+
+    println!("=== Jarvis Web UI & Core Server ===");
+    println!("  URL в браузере : http://{}", web_cfg.bind_addr);
+    println!("  Статика UI     : {}", web_cfg.static_dir.display());
+    println!("  Токен UI       : {}", web_cfg.token_path.display());
+    println!("  llama-server   : {} (online={})", loaded.app.llm.base_url, llama_ok);
+    println!("Нажмите Ctrl+C для корректной остановки.");
+
+    let cancel = CancellationToken::new();
+    let cancel_ctrl_c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\n[jarvis] получен сигнал Ctrl+C, останавливаем сервер...");
+            cancel_ctrl_c.cancel();
+        }
+    });
+
+    adapter
+        .run(cancel)
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let _ = core.shutdown().await;
     Ok(())
 }
 
