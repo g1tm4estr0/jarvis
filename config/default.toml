@@ -160,3 +160,36 @@ clause_continuation_pause_ms = 1250
 max_duration_ms = 15000
 dictation_mode = false
 dictation_end_pause_ms = 1800
+
+[voice.tts]
+enabled = true
+backend = "piper"
+phonetics_dict_path = "config/phonetics_ru.toml"
+piper_binary_path = "models/piper/piper.exe"
+piper_model_key = "piper_ru_model"
+piper_config_key = "piper_ru_config"
+voice_id = "ru_RU-irina-medium"
+speaker_id = 0
+sample_rate_hz = 22050
+num_threads = 2
+length_scale_milli = 1000
+noise_scale_milli = 667
+noise_w_milli = 800
+formatting_mode = "conversational_safe"
+max_text_segments_queue = 16
+max_queued_pcm_duration_ms = 20000
+max_parallel_synth_jobs = 1
+
+[voice.tts.splitter]
+max_sentence_chars = 220
+min_sentence_chars = 12
+
+[voice.tts.cache]
+enabled = true
+cache_dir = "data/tts_cache"
+max_entries = 512
+
+[voice.tts.candidate_policy]
+max_ram_overhead_mb = 600
+min_free_system_ram_mb = 2048
+owner_approved_listening_check = false

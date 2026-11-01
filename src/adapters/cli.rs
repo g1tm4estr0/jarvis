@@ -18,6 +18,8 @@ use crate::core::events::UiEvent;
 use crate::core::request::{
     CancelTarget, Channel, InboundMessage, Priority, RequestState, UserId,
 };
+use crate::voice::playback::AudioOutputSink;
+
 use crate::core::CoreHandle;
 use crate::error::{AppError, CoreError, LlmError};
 use crate::llm::capabilities::{CapabilityState, LlmCapabilities};
@@ -133,7 +135,20 @@ pub enum VoiceCliCommand {
         #[arg(long)]
         submit_to_llm: bool,
     },
+    /// Проверка озвучки на слух (числа, даты, сокращения, длинный ответ и прерывание, п. 9 9.md)
+    Speak {
+        /// Текст для озвучки (если не указан — прогоняется контрольный набор фраз этапа 9)
+        #[arg(short, long)]
+        text: Option<String>,
+        /// Режим чтения («safe» — базовый без URL/кода, «full» — читать полностью)
+        #[arg(long, default_value = "safe")]
+        mode: String,
+        /// Проверить мгновенную отмену после первой фразы
+        #[arg(long)]
+        test_cancel: bool,
+    },
 }
+
 
 pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
     let loaded = AppConfig::load(args.config.as_deref(), args.secrets.as_deref())?;
@@ -577,6 +592,131 @@ async fn run_voice_cmd(
             if let Some(core) = core_opt {
                 let _ = core.shutdown().await;
             }
+            Ok(())
+        }
+        VoiceCliCommand::Speak {
+            text,
+            mode,
+            test_cancel,
+        } => {
+            use crate::core::request::{GenerationId, RequestId};
+            use crate::skills::gate::PublicationGate;
+            use crate::skills::verifier::{ClaimVerifier, VerificationContext};
+            use crate::voice::playback::{InMemoryAudioOutputSink, TtsPlaybackController};
+            use crate::voice::tts::{PiperEngine, ScriptedTtsEngine, TtsEngine};
+            use crate::voice::tts_cache::TtsAudioCache;
+            use crate::voice::tts_normalizer::{
+                PhoneticsDictionary, SpeechFormattingMode, TtsTextNormalizer,
+            };
+
+            let mut tts_cfg = loaded.app.voice.tts.clone();
+            tts_cfg.formatting_mode = if mode.eq_ignore_ascii_case("full") {
+                SpeechFormattingMode::ReadFull
+            } else {
+                SpeechFormattingMode::ConversationalSafe
+            };
+
+            let dict = if tts_cfg.phonetics_dict_path.exists() {
+                PhoneticsDictionary::load_from_path(&tts_cfg.phonetics_dict_path)?
+            } else {
+                PhoneticsDictionary::default()
+            };
+            let normalizer = TtsTextNormalizer::new(dict);
+            let cache = TtsAudioCache::new(tts_cfg.cache.clone())?;
+
+            let models_manifest = if loaded.app.voice.models_manifest_path.exists() {
+                Some(ModelsManifest::load_from_path(
+                    &loaded.app.voice.models_manifest_path,
+                )?)
+            } else {
+                None
+            };
+
+            let piper =
+                PiperEngine::from_manifest_or_disabled(&tts_cfg, models_manifest.as_ref());
+            println!("[tts/engine] {:?}", piper.availability());
+
+            let engine: Arc<dyn TtsEngine> = if piper.availability().is_ready() {
+                Arc::new(piper)
+            } else {
+                let sr = tts_cfg.sample_rate_hz;
+                Arc::new(ScriptedTtsEngine::new_test_double(
+                    tts_cfg.voice_id.clone(),
+                    sr,
+                    move |req, _| {
+                        let samples_len = (req.spoken_text.chars().count().max(1) * 400).min(22_050);
+                        Ok(vec![0.05_f32; samples_len])
+                    },
+                ))
+            };
+
+            let sink = Arc::new(InMemoryAudioOutputSink::new_test_double(
+                "default-speakers-48k",
+                48_000,
+                2,
+                12,
+            ));
+
+            let controller = TtsPlaybackController::new(
+                tts_cfg,
+                normalizer.clone(),
+                cache,
+                engine,
+                sink.clone(),
+            );
+
+            let phrases = match text {
+                Some(t) => vec![t],
+                None => vec![
+                    "Привет, Джарвис готов! Частота дискретизации 8 кГц и 16 ГБ RAM проверены 2026-11-01 в 14:30.".to_string(),
+                    "Версия rustc v1.99.1 и т.д. Подробности на https://example.com/docs и в каталоге проекта.".to_string(),
+                ],
+            };
+
+            let gate = PublicationGate::new(ClaimVerifier::new());
+            let verify_ctx = VerificationContext::default();
+            let req_id = RequestId::new_v7();
+            let gen_id = GenerationId::new_v7();
+
+            println!("=== Проверка озвучки и нормализации Этапа 9 ===");
+            for (idx, raw) in phrases.iter().enumerate() {
+                let norm_preview =
+                    normalizer.normalize_for_speech(raw, controller.lifecycle_state().active_generation.map_or(loaded.app.voice.tts.formatting_mode, |_| loaded.app.voice.tts.formatting_mode));
+                println!("  [Вход #{idx}]       {raw}");
+                println!("  [Нормализация]  {}", norm_preview.spoken_text);
+                if let Some(seg) = gate.evaluate_and_build_segment(
+                    req_id,
+                    gen_id,
+                    idx as u32,
+                    raw,
+                    None,
+                    &verify_ctx,
+                ) {
+                    let count = controller
+                        .submit_verified_segment(&seg)
+                        .map_err(|e| AppError::Voice(crate::voice::VoiceError::Wake(format!("{e:?}"))))?;
+                    println!("  [Синтезировано] {count} предл.");
+                }
+                if test_cancel && idx == 0 {
+                    let _ = controller.cancel_generation(Some(gen_id));
+                    let m = controller.metrics_snapshot();
+                    println!(
+                        "  [Отмена]        logical_stop={:?} ms, audible_stop={:?} ms, queued_after={} ms",
+                        m.last_logical_stop_latency_ms,
+                        m.last_audible_stop_latency_ms,
+                        sink.queued_duration_ms()
+                    );
+                    break;
+                }
+            }
+            if !test_cancel {
+                let _ = controller.finish_generation(gen_id);
+            }
+            let m = controller.metrics_snapshot();
+            println!(
+                "=== Метрики TTS: accepted={}, synthesized={}, cache_hits={}, late_dropped={} ===",
+                m.segments_accepted, m.phrases_synthesized, m.cache_hits, m.late_chunks_dropped
+            );
             Ok(())
         }
     }

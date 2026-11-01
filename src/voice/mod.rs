@@ -13,8 +13,12 @@ pub mod matcher;
 pub mod metrics;
 pub mod normalizer;
 pub mod pipeline;
+pub mod playback;
 pub mod stt;
 pub mod training;
+pub mod tts;
+pub mod tts_cache;
+pub mod tts_normalizer;
 pub mod vad;
 pub mod wake;
 
@@ -63,6 +67,11 @@ pub use pipeline::{
     InternalCaptureSubstate, PipelineTickReport, SpeculativeContextSnapshot,
     SpeculativeContextTracker, VoiceSessionConfig, VoiceSessionExitOutcome, VoiceSessionPipeline,
 };
+pub use playback::{
+    resample_linear_f32, upmix_mono_to_channels, AudioOutputSink, InMemoryAudioOutputSink,
+    OutputDeviceFormat, SegmentSpeechRejection, TtsPlaybackController, TtsPlaybackMetricsSnapshot,
+    TtsSpeakingLifecycleState,
+};
 pub use stt::{
     GigaAmOfflineRecognizer, OfflineRecognizer, PartialTranscriptEvent, ScriptedOfflineRecognizer,
     ScriptedStreamingRecognizer, SttBackendAvailability, SttBackendChoice, SttConfig,
@@ -71,6 +80,21 @@ pub use stt::{
 };
 pub use training::{
     TrainingConfig, TrainingManifest, TrainingRecorder, TrainingSampleKind, TrainingSampleMeta,
+};
+pub use tts::{
+    PiperEngine, ScriptedTtsEngine, SidecarTtsEngine, TtsBackendAvailability, TtsBackendChoice,
+    TtsCandidatePolicyConfig, TtsConfig, TtsEngine, TtsModelMetadata, TtsSynthesisRequest,
+    TtsSynthesizedAudio, DEFAULT_PIPER_SAMPLE_RATE_HZ, MANIFEST_KEY_PIPER_CONFIG,
+    MANIFEST_KEY_PIPER_MODEL,
+};
+pub use tts_cache::{
+    CachedPcmMetadata, CachedTtsAudio, TtsAudioCache, TtsCacheConfig, TtsCacheKey,
+    TtsCacheKeyInputs,
+};
+pub use tts_normalizer::{
+    cardinal_ru_u64, NormalizedTtsPhrase, PhoneticsDictionary, SentenceSplitterConfig,
+    SpeechFormattingMode, StatefulSentenceSplitter, TtsTextNormalizer,
+    DEFAULT_TTS_NORMALIZER_VERSION,
 };
 pub use vad::{EnergyGateVad, SileroVadConfig, Vad, VadEvent, VoiceStateTracker};
 pub use wake::{
@@ -132,6 +156,9 @@ pub struct VoiceConfig {
     /// Настройки сессии захвата запроса после wake (п. 4 `8.md`).
     #[serde(default)]
     pub session: VoiceSessionConfig,
+    /// Конфигурация синтеза речи TTS и воспроизведения (Этап 9, `9.md`).
+    #[serde(default)]
+    pub tts: TtsConfig,
 }
 
 impl Default for VoiceConfig {
@@ -151,10 +178,10 @@ impl Default for VoiceConfig {
             training: TrainingConfig::default(),
             stt: SttConfig::default(),
             session: VoiceSessionConfig::default(),
+            tts: TtsConfig::default(),
         }
     }
 }
-
 impl Eq for VoiceConfig {}
 
 impl VoiceConfig {
@@ -190,6 +217,7 @@ impl VoiceConfig {
         self.training.validate()?;
         self.stt.validate()?;
         self.session.validate()?;
+        self.tts.validate()?;
         Ok(())
     }
 
