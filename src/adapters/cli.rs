@@ -91,7 +91,7 @@ pub enum TrainingCliCommand {
 pub enum TrainingRecordTarget {
     /// Записать N примеров произнесения «Джарвис»
     Wake {
-        #[arg(short, long, default_value_t = 3)]
+        #[arg(short = 'n', long, default_value_t = 3)]
         count: usize,
         #[arg(long)]
         speaker: Option<String>,
@@ -113,6 +113,7 @@ pub enum TrainingRecordTarget {
     },
 }
 
+
 #[derive(Debug, Subcommand)]
 pub enum VoiceCliCommand {
     /// Прогнать WAV из data/kws_samples/manifest.json через WakePipeline и вывести отчёт FAR/FRR
@@ -120,6 +121,17 @@ pub enum VoiceCliCommand {
         /// Режим wake (both, oww, asr_text, either)
         #[arg(short, long)]
         mode: Option<String>,
+    },
+    /// Прогнать WAV-запись через полный голосовой конвейер wake -> захват -> STT -> CoreHandle (п. 8 8.md)
+    Replay {
+        /// Путь к входному WAV-файлу
+        wav_path: PathBuf,
+        /// Опциональная тестовая расшифровка для scripted test-double, если локальные веса STT отключены
+        #[arg(long)]
+        scripted_transcript: Option<String>,
+        /// Отправить финальный Request в реальный llama-server через CoreHandle::submit
+        #[arg(long)]
+        submit_to_llm: bool,
     },
 }
 
@@ -340,6 +352,231 @@ async fn run_voice_cmd(
                 wake_cfg.decision.score_is_calibrated_probability,
             )?;
             println!("{}", report.format_markdown());
+            Ok(())
+        }
+        VoiceCliCommand::Replay {
+            wav_path,
+            scripted_transcript,
+            submit_to_llm,
+        } => {
+            use crate::voice::audio_io::{AudioInputSource, WavFileInputSource};
+            use crate::voice::history::AudioHistory;
+            use crate::voice::pipeline::{VoiceSessionExitOutcome, VoiceSessionPipeline};
+            use crate::voice::stt::{
+                GigaAmOfflineRecognizer, OfflineRecognizer, ScriptedOfflineRecognizer,
+                StreamingRecognizer, ToneStreamingRecognizer,
+            };
+            use crate::voice::VAD_FRAME_SAMPLES;
+
+            let mut source = WavFileInputSource::open_test_double(&wav_path, VAD_FRAME_SAMPLES)?;
+            println!(
+                "=== Jarvis Voice Replay: {} ({:.2} с, test_double={}) ===",
+                wav_path.display(),
+                source.duration_secs(),
+                source.is_test_double()
+            );
+
+            let mut wake_cfg = loaded.app.voice.wake.clone();
+            let lexicon = if wake_cfg.lexicon_path.exists() {
+                WakeLexiconConfig::load_from_path(&wake_cfg.lexicon_path)?
+            } else {
+                WakeLexiconConfig::default()
+            };
+
+            let models_manifest = if loaded.app.voice.models_manifest_path.exists() {
+                Some(ModelsManifest::load_from_path(
+                    &loaded.app.voice.models_manifest_path,
+                )?)
+            } else {
+                None
+            };
+
+            let scripted_line = scripted_transcript
+                .clone()
+                .unwrap_or_else(|| "Джарвис какая погода завтра".to_string());
+
+            let oww_detector: Option<Box<dyn crate::voice::WakeDetector>> =
+                if let Some(ref man) = models_manifest {
+                    if man.models.contains_key(&wake_cfg.oww_model_manifest_key) {
+                        Some(Box::new(OwwWake::from_manifest(
+                            &wake_cfg.oww_model_manifest_key,
+                            man,
+                            loaded.app.voice.features.clone(),
+                            wake_cfg.decision.clone(),
+                        )?))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            if oww_detector.is_none() && wake_cfg.mode == WakeMode::Both {
+                wake_cfg.mode = WakeMode::AsrText;
+            }
+
+            let wake_text_for_closure = scripted_line.clone();
+            let asr_wake = Some(AsrTextWake::new(
+                Box::new(ScriptedWakeAsr::new_test_double(move |samples| {
+                    let energy: f32 = if samples.is_empty() {
+                        0.0
+                    } else {
+                        (samples.iter().map(|s| s * s).sum::<f32>() / (samples.len() as f32)).sqrt()
+                    };
+                    if energy >= 0.01 {
+                        (wake_text_for_closure.clone(), None)
+                    } else {
+                        (String::new(), None)
+                    }
+                })),
+                lexicon.clone(),
+                wake_cfg.asr_duty_cycle_max,
+            )?);
+
+            let tone = ToneStreamingRecognizer::from_manifest_or_disabled(
+                &loaded.app.voice.stt,
+                models_manifest.as_ref(),
+                lexicon.clone(),
+            )?;
+            println!("[stt/streaming] {:?}", tone.availability());
+            let streaming_stt: Option<Box<dyn StreamingRecognizer>> = Some(Box::new(tone));
+
+            let gigaam = GigaAmOfflineRecognizer::from_manifest_or_disabled(
+                &loaded.app.voice.stt,
+                models_manifest.as_ref(),
+                lexicon.clone(),
+            );
+            println!("[stt/offline]   {:?}", gigaam.availability());
+
+            let offline_stt: Option<Box<dyn OfflineRecognizer>> =
+                if gigaam.availability().is_ready() {
+                    Some(Box::new(gigaam))
+                } else if scripted_transcript.is_some() {
+                    let line = scripted_line.clone();
+                    Some(Box::new(ScriptedOfflineRecognizer::new_test_double(
+                        lexicon.clone(),
+                        move |_| (line.clone(), Vec::new()),
+                    )))
+                } else {
+                    Some(Box::new(gigaam))
+                };
+
+            let core_opt = if submit_to_llm {
+                let client = LlamaHttpClient::with_api_key(
+                    loaded.app.llm.clone(),
+                    loaded.secrets.llm_api_key.clone(),
+                )?;
+                let profile = if loaded.app.llm.profile.eq_ignore_ascii_case("B") {
+                    SlotProfile::ProfileB
+                } else {
+                    SlotProfile::ProfileA
+                };
+                let scheduler = Arc::new(LlmScheduler::with_llama_client(
+                    client,
+                    &loaded.app.limits,
+                    profile,
+                ));
+                let storage = StorageDb::open(loaded.app.storage.clone())?;
+                let cpu_pool = CpuPool::new(loaded.app.cpu_pool.clone())?;
+                let timeout = Duration::from_millis(loaded.app.llm.overall_timeout_ms);
+                let core = CoreHandle::new(
+                    scheduler,
+                    storage,
+                    cpu_pool,
+                    loaded.app.limits.clone(),
+                    timeout,
+                );
+                core.register_skill(Arc::new(EchoReadOnlyTestSkill::new()));
+                Some(core)
+            } else {
+                None
+            };
+
+            let history = AudioHistory::new(
+                loaded.app.voice.history_capacity_samples(),
+                loaded.app.voice.pre_roll_samples(),
+            )?;
+            let owner = UserId::new_v7();
+            let metrics = Arc::new(WakeRuntimeMetrics::new());
+            let wake_pipeline = WakePipeline::new(
+                wake_cfg,
+                owner,
+                oww_detector,
+                asr_wake,
+                metrics,
+            )?;
+
+            let mut session_pipeline = VoiceSessionPipeline::new(
+                loaded.app.voice.session.clone(),
+                owner,
+                None,
+                history,
+                wake_pipeline,
+                streaming_stt,
+                offline_stt,
+                lexicon,
+            )?;
+            let mut vad = EnergyGateVad::new_test_double(0.015, 2, 4);
+
+            let reports = session_pipeline
+                .replay_all_from_source(&mut source, &mut vad, core_opt.as_ref())
+                .await?;
+
+            for rep in &reports {
+                for ev in &rep.emitted_ui_events {
+                    match ev {
+                        UiEvent::VoiceState { state, .. } => {
+                            println!("  [VoiceState] -> {:?}", state);
+                        }
+                        UiEvent::WakeDetected {
+                            voice_session,
+                            source,
+                        } => {
+                            println!(
+                                "  [WakeDetected] session={} source={:?}",
+                                voice_session, source
+                            );
+                        }
+                        UiEvent::PartialTranscript {
+                            revision, text, ..
+                        } => {
+                            println!("  [Partial #{revision}] {text}");
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ref stt) = rep.last_stt_result {
+                    println!("  [STT raw]        {}", stt.raw_text);
+                    println!("  [STT normalized] {}", stt.normalized_text);
+                }
+                if let Some(ref exit) = rep.session_exit {
+                    match exit {
+                        VoiceSessionExitOutcome::SubmittedRequest {
+                            request_id,
+                            inbound,
+                            ..
+                        } => {
+                            println!(
+                                "  [Outcome] Submitted RequestId={} channel={:?} text='{}'",
+                                request_id, inbound.channel, inbound.text
+                            );
+                        }
+                        VoiceSessionExitOutcome::ControlCommand { command, .. } => {
+                            println!(
+                                "  [Outcome] ControlCommand '{}' -> CoreHandle::cancel (LLM bypassed)",
+                                command
+                            );
+                        }
+                        other => {
+                            println!("  [Outcome] {:?}", other);
+                        }
+                    }
+                }
+            }
+
+            if let Some(core) = core_opt {
+                let _ = core.shutdown().await;
+            }
             Ok(())
         }
     }

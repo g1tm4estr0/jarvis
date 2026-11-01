@@ -189,9 +189,7 @@ pub struct OwwWake {
     extractor: LogMelFeatureExtractor,
     gate: WakeDecisionGate,
     #[cfg(feature = "oww")]
-    tract_plan: Option<
-        tract_onnx::prelude::TypedRunnableModel<tract_onnx::prelude::TypedModel>,
-    >,
+    tract_plan: Option<tract_onnx::prelude::TypedRunnableModel>,
     /// Явный test-double скорер для детерминированных тестов без внешних `.onnx` весов.
     custom_scorer: Option<Box<dyn FnMut(&[f32]) -> f32 + Send>>,
 }
@@ -753,6 +751,15 @@ impl WakePipeline {
 
     pub fn metrics(&self) -> &Arc<WakeRuntimeMetrics> {
         &self.metrics
+    }
+
+    /// Сбрасывает внутреннюю фазу `WakePipeline` в ожидание нового wake-слова,
+    /// когда захват запроса передан внешнему `VoiceSessionPipeline` (Этап 8).
+    pub fn reset_to_listening(&mut self) {
+        self.phase = PipelinePhase::Listening;
+        if self.state != VoiceState::Speaking {
+            self.state = VoiceState::Standby;
+        }
     }
 
     /// Переводит конвейер в состояние `Speaking` (или возвращает в `Standby` с пост-TTS кулдауном).

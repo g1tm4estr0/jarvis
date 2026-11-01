@@ -1,0 +1,70 @@
+// src/voice/audio_io.rs
+//! Абстракция источника аудиовхода для голосового конвейера (п. 8 `8.md`):
+//! реальное устройство захвата или детерминированный WAV-файл (test double с явной маркировкой)
+//! для `jarvis voice replay <файл.wav>` и регрессионных тестов без микрофона.
+
+use std::path::{Path, PathBuf};
+
+use crate::core::request::VoiceMeta;
+use crate::voice::dsp::AudioDspChunk;
+use crate::voice::VoiceError;
+
+/// Вид источника аудиовхода.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSourceKind {
+    /// Реальное аудиоустройство захвата (`cpal` + `rtrb` + `AudioDspProcessor`).
+    RealtimeMicrophone { device_name: String },
+    /// Детерминированный WAV-файл (`hound`), явно помеченный как test double / replay source.
+    DeterministicWavTestDouble { path: PathBuf },
+    /// Детерминированный буфер в памяти (16 кГц mono), явно помеченный как test double.
+    InMemorySliceTestDouble { label: String },
+}
+
+/// Единый контракт источника аудио 16 кГц mono для голосового конвейера (п. 8 `8.md`).
+pub trait AudioInputSource: Send {
+    /// Паспорт источника (реальное устройство или test double).
+    fn source_kind(&self) -> &AudioSourceKind;
+
+    /// Явная проверка, является ли источник тестовым дублёром / replay-источником.
+    fn is_test_double(&self) -> bool;
+
+    /// Метаданные исходного аудиопотока для `InboundMessage.voice` (`VoiceMeta`).
+    fn voice_meta(&self) -> VoiceMeta;
+
+    /// Вычитывает следующий блок `16 кГц mono` с монотонным `sample_index`.
+    /// Возвращает `Ok(None)`, когда детерминированный файл/буфер исчерпан.
+    fn next_16k_chunk(&mut self) -> Result<Option<AudioDspChunk>, VoiceError>;
+
+    /// Сбрасывает источник в начало (для повторных прогонов в тестах).
+    fn reset(&mut self) -> Result<(), VoiceError>;
+}
+
+/// Источник аудио из WAV-файла (`hound`) с автоматическим downmix и stateful-ресемплингом в 16 кГц mono.
+pub struct WavFileInputSource {
+    kind: AudioSourceKind,
+    meta: VoiceMeta,
+    samples_16k: Vec<f32>,
+    chunk_samples: usize,
+    cursor: usize,
+    sequence_number: u64,
+}
+
+impl WavFileInputSource {
+    pub fn open_test_double(
+        path: impl AsRef<Path>,
+        chunk_samples_16k: usize,
+    ) -> Result<Self, VoiceError> {
+        let _ = (path, chunk_samples_16k);
+        unimplemented!("полная реализация в Ответе 6")
+    }
+}
+
+/// Источник аудио из готового вектора 16 кГц mono для модульных тестов.
+pub struct InMemoryAudioInputSource {
+    kind: AudioSourceKind,
+    meta: VoiceMeta,
+    samples_16k: Vec<f32>,
+    chunk_samples: usize,
+    cursor: usize,
+    sequence_number: u64,
+}
