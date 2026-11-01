@@ -1,13 +1,17 @@
 // src/voice/dsp.rs
 //! Обработка сигнала в выделенном `audio-dsp` потоке:
 //! `capture format (N ch, native Hz) → downmix (1 ch) → stateful resampler (rubato) → 16 кГц mono`
-//! с присвоением абсолютного монотонного `sample_index`.
+//! с присвоением абсолютного монотонного `sample_index`, а также каскад `16 кГц → 8 кГц`
+//! с антиалиасинговой фильтрацией и корректным `flush`/`reset` для 8-кГц моделей (п. 3 `8.md`).
 
 use rubato::{FftFixedIn, Resampler};
 use serde::{Deserialize, Serialize};
 
 use crate::voice::callback::SpscAudioConsumer;
 use crate::voice::{VoiceError, INTERNAL_SAMPLE_RATE};
+
+/// Целевая частота дискретизации для 8-килогерцового потокового кандидата `T-one` (п. 2–3 `8.md`).
+pub const TONE_SAMPLE_RATE: u32 = 8_000;
 
 /// Выходной блок 16 кГц mono с точной привязкой к глобальной шкале `sample_index`.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +83,7 @@ impl Downmixer {
     }
 }
 
-/// Stateful-ресемплер в канонические 16 кГц mono на базе `rubato::FftFixedIn`.
+/// Stateful-ресемплер в канонические 16 кГц mono (или заданный `target_sample_rate`) на базе `rubato::FftFixedIn`.
 pub struct StatefulResampler16k {
     input_sample_rate: u32,
     output_sample_rate: u32,
@@ -91,8 +95,7 @@ pub struct StatefulResampler16k {
 }
 
 impl StatefulResampler16k {
-    /// Создаёт stateful-ресемплер `input_sample_rate -> 16000 Гц` (либо настраиваемый `target_rate`,
-    /// например 8 000 Гц для T-one на этапе 8).
+    /// Создаёт stateful-ресемплер `input_sample_rate -> target_sample_rate` (например 16 000 Гц или 8 000 Гц).
     pub fn new_with_target(
         input_sample_rate: u32,
         target_sample_rate: u32,
@@ -158,11 +161,21 @@ impl StatefulResampler16k {
     }
 
     #[inline]
+    pub fn chunk_size_in(&self) -> usize {
+        self.chunk_size_in
+    }
+
+    #[inline]
+    pub fn pending_input_samples(&self) -> usize {
+        self.pending_mono_in.len()
+    }
+
+    #[inline]
     pub fn is_passthrough(&self) -> bool {
         self.resampler.is_none()
     }
 
-    /// Сбрасывает накопленный буфер и внутреннее состояние фильтра (например, при смене устройства).
+    /// Сбрасывает накопленный буфер и внутреннее состояние фильтра (при смене устройства или новой сессии).
     pub fn reset(&mut self) {
         self.pending_mono_in.clear();
         if let Some(ref mut r) = self.resampler {
@@ -171,16 +184,16 @@ impl StatefulResampler16k {
     }
 
     /// Подаёт новые моно-отсчёты входной частоты и дописывает готовые отсчёты
-    /// целевой частоты (16 кГц) в `out_16k` без аллокаций в самом `rubato`.
+    /// целевой частоты в `out_buf` без лишних аллокаций внутри `rubato`.
     pub fn process_mono_into(
         &mut self,
         mono_input: &[f32],
-        out_16k: &mut Vec<f32>,
+        out_buf: &mut Vec<f32>,
     ) -> Result<usize, VoiceError> {
-        let initial_out_len = out_16k.len();
+        let initial_out_len = out_buf.len();
 
         let Some(ref mut resampler) = self.resampler else {
-            out_16k.extend_from_slice(mono_input);
+            out_buf.extend_from_slice(mono_input);
             return Ok(mono_input.len());
         };
 
@@ -204,14 +217,101 @@ impl StatefulResampler16k {
                 .process_into_buffer(&self.input_channel_buf, &mut self.output_channel_buf, None)
                 .map_err(|e| VoiceError::Resampler(e.to_string()))?;
 
-            out_16k.extend_from_slice(&self.output_channel_buf[0][..produced_frames]);
+            out_buf.extend_from_slice(&self.output_channel_buf[0][..produced_frames]);
         }
 
         if consumed > 0 {
             self.pending_mono_in.drain(..consumed);
         }
 
-        Ok(out_16k.len() - initial_out_len)
+        Ok(out_buf.len() - initial_out_len)
+    }
+
+    /// Дожимает (flush) остаток незавершённого входного блока в конце сегмента с дополнением нулями
+    /// и обрезкой по ожидаемому числу выходных отсчётов, после чего сбрасывает фильтр (п. 3 `8.md`).
+    pub fn flush_into(&mut self, out_buf: &mut Vec<f32>) -> Result<usize, VoiceError> {
+        let Some(ref mut resampler) = self.resampler else {
+            let n = self.pending_mono_in.len();
+            if n > 0 {
+                out_buf.extend_from_slice(&self.pending_mono_in);
+                self.pending_mono_in.clear();
+            }
+            return Ok(n);
+        };
+
+        let remaining_in = self.pending_mono_in.len();
+        if remaining_in == 0 {
+            return Ok(0);
+        }
+
+        let expected_tail_out = ((remaining_in as u64) * u64::from(self.output_sample_rate))
+            .div_ceil(u64::from(self.input_sample_rate)) as usize;
+
+        let needed = resampler.input_frames_next();
+        if self.input_channel_buf[0].len() != needed {
+            self.input_channel_buf[0].resize(needed, 0.0);
+        } else {
+            self.input_channel_buf[0].fill(0.0);
+        }
+        let copy_len = remaining_in.min(needed);
+        self.input_channel_buf[0][..copy_len].copy_from_slice(&self.pending_mono_in[..copy_len]);
+        self.pending_mono_in.clear();
+
+        let (_, produced_frames) = resampler
+            .process_into_buffer(&self.input_channel_buf, &mut self.output_channel_buf, None)
+            .map_err(|e| VoiceError::Resampler(e.to_string()))?;
+
+        let take = produced_frames.min(expected_tail_out);
+        out_buf.extend_from_slice(&self.output_channel_buf[0][..take]);
+        resampler.reset();
+        Ok(take)
+    }
+}
+
+/// Специализированный stateful-ресемплер `16 кГц → 8 кГц` с антиалиасинговой фильтрацией
+/// (срез ФНЧ ниже частоты Найквиста 4 кГц в `rubato::FftFixedIn`) для `T-one` (п. 3 `8.md`).
+///
+/// Примечание (п. 3 `8.md`): низкочастотный антиалиасинговый фильтр предотвращает заворот спектра
+/// (aliasing) частот 4..8 кГц в полосу 0..4 кГц, но не восстанавливает высокие частоты при обратном
+/// переходе.
+pub struct StatefulResampler16kTo8k {
+    inner: StatefulResampler16k,
+}
+
+impl StatefulResampler16kTo8k {
+    /// Создаёт ресемплер `16 000 Гц → 8 000 Гц`.
+    /// Для чанка 300 мс @ 16 кГц (4800 отсчётов → 2400 отсчётов @ 8 кГц) удобно указывать `chunk_size_16k = 480` или `960`.
+    pub fn new(chunk_size_16k: usize) -> Result<Self, VoiceError> {
+        let inner = StatefulResampler16k::new_with_target(
+            INTERNAL_SAMPLE_RATE,
+            TONE_SAMPLE_RATE,
+            chunk_size_16k,
+        )?;
+        Ok(Self { inner })
+    }
+
+    #[inline]
+    pub fn process_16k_into(
+        &mut self,
+        samples_16k: &[f32],
+        out_8k: &mut Vec<f32>,
+    ) -> Result<usize, VoiceError> {
+        self.inner.process_mono_into(samples_16k, out_8k)
+    }
+
+    #[inline]
+    pub fn flush_into(&mut self, out_8k: &mut Vec<f32>) -> Result<usize, VoiceError> {
+        self.inner.flush_into(out_8k)
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    #[inline]
+    pub fn pending_16k_samples(&self) -> usize {
+        self.inner.pending_input_samples()
     }
 }
 
@@ -274,6 +374,25 @@ impl AudioDspProcessor {
             return Ok(None);
         }
 
+        let start = self.next_sample_index;
+        let end = start + (produced as u64);
+        self.next_sample_index = end;
+
+        Ok(Some(AudioDspChunk {
+            start_sample_index: start,
+            end_sample_index: end,
+            source_sequence_number: sequence_number,
+            samples: self.resampled_scratch.clone(),
+        }))
+    }
+
+    /// Дожимает (flush) хвост ресемплера в конце файла/потока и возвращает финальный `AudioDspChunk`.
+    pub fn flush_remaining(&mut self, sequence_number: u64) -> Result<Option<AudioDspChunk>, VoiceError> {
+        self.resampled_scratch.clear();
+        let produced = self.resampler.flush_into(&mut self.resampled_scratch)?;
+        if produced == 0 {
+            return Ok(None);
+        }
         let start = self.next_sample_index;
         let end = start + (produced as u64);
         self.next_sample_index = end;

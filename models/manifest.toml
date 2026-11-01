@@ -1,0 +1,5 @@
+﻿[models.oww_jarvis]
+path = "models/oww_jarvis_candidate.onnx"
+sha256 = "a5e41fb8ddcccebfbc16cd08620e59184b6e9fe675cefee2dda80f06ad104fdf"
+license = "personal-owner"
+personal_use_only = true

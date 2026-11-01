@@ -1,7 +1,9 @@
 // src/voice/mod.rs
 //! Подсистема аудиовхода, RT-safe callback, DSP-ресемплинга, кольцевого буфера
-//! `AudioHistory`, `Vad`, wake-конвейера «Джарвис», режима `Training` и метрик KWS (Этап 7A + 7B).
+//! `AudioHistory`, `Vad`, wake-конвейера «Джарвис», финального STT (`StreamingRecognizer` /
+//! `OfflineRecognizer`), нормализации речи и автомата голосовой сессии (Этап 7A + 7B + 8).
 
+pub mod audio_io;
 pub mod callback;
 pub mod device;
 pub mod dsp;
@@ -9,6 +11,9 @@ pub mod features;
 pub mod history;
 pub mod matcher;
 pub mod metrics;
+pub mod normalizer;
+pub mod pipeline;
+pub mod stt;
 pub mod training;
 pub mod vad;
 pub mod wake;
@@ -21,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use audio_io::{
+    AudioInputSource, AudioSourceKind, InMemoryAudioInputSource, WavFileInputSource,
+};
 pub use callback::{
     process_callback_f32, process_callback_i16, process_callback_u16, CallbackTelemetry,
     CallbackTelemetrySnapshot, OverflowPolicy, SpscAudioBridge, SpscAudioConsumer,
@@ -31,7 +39,10 @@ pub use device::{
     negotiate_input_format_from_list, AudioDeviceReport, DeviceLossDetector, DeviceStatus,
     NegotiatedAudioFormat, SupportedFormatDescriptor,
 };
-pub use dsp::{AudioDspChunk, AudioDspProcessor, Downmixer, StatefulResampler16k};
+pub use dsp::{
+    AudioDspChunk, AudioDspProcessor, Downmixer, StatefulResampler16k, StatefulResampler16kTo8k,
+    TONE_SAMPLE_RATE,
+};
 pub use features::{
     FeatureConfigV1, FeatureNormalization, FeatureTensorLayout, LogMelFeatureExtractor,
     WakeDecisionConfig, WakeDecisionGate, WakeFrameDecision, FEATURE_SCHEMA_VERSION_V1,
@@ -44,6 +55,19 @@ pub use matcher::{
 pub use metrics::{
     LatencySummaryMs, WakeEvaluationCase, WakeQualityReport, WakeRuntimeMetrics,
     WakeRuntimeMetricsSnapshot, MIN_RECOMMENDED_NEGATIVE_HOURS,
+};
+pub use normalizer::{
+    NormalizationWarning, NormalizedTranscript, NormalizedUtteranceKind, VoiceTranscriptNormalizer,
+};
+pub use pipeline::{
+    InternalCaptureSubstate, PipelineTickReport, SpeculativeContextSnapshot,
+    SpeculativeContextTracker, VoiceSessionConfig, VoiceSessionExitOutcome, VoiceSessionPipeline,
+};
+pub use stt::{
+    GigaAmOfflineRecognizer, OfflineRecognizer, PartialTranscriptEvent, ScriptedOfflineRecognizer,
+    ScriptedStreamingRecognizer, SttBackendAvailability, SttBackendChoice, SttConfig,
+    SttFinalizationReason, SttModelMetadata, SttResult, SttWordTimestamp, StreamingRecognizer,
+    ToneStreamingRecognizer,
 };
 pub use training::{
     TrainingConfig, TrainingManifest, TrainingRecorder, TrainingSampleKind, TrainingSampleMeta,
@@ -70,7 +94,7 @@ pub const DEFAULT_HISTORY_DURATION_SECS: u32 = 30;
 /// Предварительный отступ (pre-roll) до начала wake-слова по умолчанию (500 мс).
 pub const DEFAULT_PRE_ROLL_MS: u32 = 500;
 
-/// Конфигурация голосового тракта Этапа 7 (`[voice]` в `config/default.toml`).
+/// Конфигурация голосового тракта Этапа 7 + 8 (`[voice]` в `config/default.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
@@ -102,6 +126,12 @@ pub struct VoiceConfig {
     /// Конфигурация записи тренировочных и тестовых примеров `Training` (п. 5 `7.md`).
     #[serde(default)]
     pub training: TrainingConfig,
+    /// Конфигурация финального и потокового STT (Этап 8, п. 1–2 `8.md`).
+    #[serde(default)]
+    pub stt: SttConfig,
+    /// Настройки сессии захвата запроса после wake (п. 4 `8.md`).
+    #[serde(default)]
+    pub session: VoiceSessionConfig,
 }
 
 impl Default for VoiceConfig {
@@ -119,6 +149,8 @@ impl Default for VoiceConfig {
             features: FeatureConfigV1::default(),
             wake: WakeConfig::default(),
             training: TrainingConfig::default(),
+            stt: SttConfig::default(),
+            session: VoiceSessionConfig::default(),
         }
     }
 }
@@ -126,7 +158,7 @@ impl Default for VoiceConfig {
 impl Eq for VoiceConfig {}
 
 impl VoiceConfig {
-    /// Валидация параметров аудиоконвейера, признаков, wake-режимов и Training.
+    /// Валидация параметров аудиоконвейера, признаков, wake-режимов, Training, STT и сессии.
     pub fn validate(&self) -> Result<(), String> {
         if self.callback_ring_capacity_samples < 512 {
             return Err(
@@ -156,6 +188,8 @@ impl VoiceConfig {
         self.features.validate()?;
         self.wake.validate()?;
         self.training.validate()?;
+        self.stt.validate()?;
+        self.session.validate()?;
         Ok(())
     }
 
@@ -247,7 +281,7 @@ pub struct AudioPipelineMetrics {
     pub history_wraparound_count: u64,
 }
 
-/// Ошибки аудиовхода, DSP, `AudioHistory`, `Vad`, `Wake` и `Training`.
+/// Ошибки аудиовхода, DSP, `AudioHistory`, `Vad`, `Wake`, `STT`, `AudioInputSource` и `Training`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VoiceError {
     #[error("no audio input device available: {0}")]
@@ -282,6 +316,10 @@ pub enum VoiceError {
     Lexicon { path: String, reason: String },
     #[error("wake pipeline error: {0}")]
     Wake(String),
+    #[error("STT error: {0}")]
+    Stt(String),
+    #[error("audio input source error at '{path}': {reason}")]
+    AudioSource { path: String, reason: String },
     #[error("training recorder error at '{path}': {reason}")]
     Training { path: String, reason: String },
     #[error("failed to read models manifest '{path}': {reason}")]

@@ -1,28 +1,27 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 7B (Wake-конвейер «Джарвис», Training, препроцессинг и метрики FAR/FRR)
-Сделано в Этапе 7B (этап 7 завершён целиком):
-- `src/voice/features.rs`: версионированная схема `FeatureConfigV1` (`schema_version = 1`, 16 кГц, окно STFT 400 / шаг 160, FFT 512, 32 mel-бина, окно классификатора 1200 мс / шаг 80 мс), инкрементальный `LogMelFeatureExtractor` и решатель `WakeDecisionGate` (совместная калибровка `threshold`, `speaking_threshold`, `consecutive_detections`, `hysteresis_release_threshold`, `cooldown`; `raw_score` явно не называется откалиброванной вероятностью).
-- `config/wake_ru.toml` и `src/voice/matcher.rs`: русская нормализация (`ё -> е`, снятие пунктуации) + фонетическая свёртка `дж/ж/ч`, проверка ведущей позиции (`leading`: начало фразы или после паузы `>= min_leading_pause_ms`), отсев похожих слов (`Джафар`, `Чарльз`, `жар весь`, `сервис`), отсев «Джарвис» в середине фразы, анти-эхо `EchoTextFilter` для состояния `VoiceState::Speaking` и детекция голосовых команд отмены («Джарвис, стоп/хватит»).
-- `src/voice/wake.rs`: контракт `WakeDetector`, `OwwWake` на чистом Rust (`tract-onnx` под `feature = "oww"` без второго C++ ORT + test-double скорер), `SherpaStreamingWakeAsr` (`feature = "voice"`, по выписке `docs/api_notes/sherpa-onnx.md`) + `ScriptedWakeAsr`, `AsrDutyCycleTracker` (лимит `wake.asr_duty_cycle_max`, «секунд ASR в минуту»), `AsrTextWake` с немедленной очисткой не-wake текста и оркестратор `WakePipeline` (режимы `both`, `oww`, `asr_text`, `either`, автоматический захват `CapturedVoiceQuery` после wake, окно `followup_window_ms`).
-- `src/voice/training.rs` и `src/adapters/cli.rs`: режим `Training` (`jarvis training record wake --count N` и `jarvis training record background --duration S`) с реальной записью с микрофона в `data/kws_samples/` (16 кГц mono PCM16 WAV через `hound` + манифест с SHA-256).
-- `src/voice/metrics.rs` и `jarvis voice evaluate`: расчёт FAR/час, FRR, задержки `p50/p95/max`, времени CPU и дельты RAM с предупреждением при длительности негативного теста `< 1 ч`.
-- `tools/kws/{pipeline.py,README.md}`: валидация манифеста, сплиты `train/val/test` по непересекающимся `(speaker, session_id)`, `negative mining`, проверка совпадения препроцессинга с `FeatureConfigV1` и экспорт кандидата в ONNX.
-- `tests/stage7b_wake_pipeline_training_and_metrics_tests.rs`: все 10 тестов зелёные.
+# HANDOFF после Этапа 8 (Финальный и потоковый STT, нормализация речи, автомат голосовой сессии и WAV replay)
+Сделано в Этапе 8:
+- `src/voice/stt.rs`: разделены трейты `StreamingRecognizer` (`accept_audio_16k -> partial -> finalize -> reset`) и `OfflineRecognizer` (`recognize(segment_16k) -> SttResult`); реализованы `ToneStreamingRecognizer` (8 кГц CTC, чанк 300 мс) и `GigaAmOfflineRecognizer` (16 кГц transducer) с проверкой SHA-256 по `models/manifest.toml` и честным статусом `SttBackendAvailability::Disabled` при отсутствии весов, а также явно маркированные `ScriptedStreamingRecognizer` и `ScriptedOfflineRecognizer` (`is_test_double = true`).
+- `src/voice/dsp.rs`: добавлен `StatefulResampler16kTo8k` (`rubato::FftFixedIn`, `16 кГц -> 8 кГц`) с антиалиасинговой НЧ-фильтрацией, `flush_into` и `reset`.
+- `src/voice/normalizer.rs`: `VoiceTranscriptNormalizer` сохраняет `raw_text`, удаляет начальное слово «Джарвис» только при подтверждённой начальной активации (сохраняя «как пишется слово Джарвис»), не переписывает отрицания («нет, не ...»), числа, даты и имена, помечает неоднозначные параметры (`AmbiguousParameterNeedsClarification`) и выделяет голосовые команды отмены («стоп», «хватит», «отмена»).
+- `src/voice/pipeline.rs`: автомат `VoiceSessionPipeline` с внутренними подшагами `Endpointing`, `Submitted` и `ReadyForNextWake`, которые никогда не публикуются в `UiEvent` (наружу уходят только канонические `VoiceState` из Ядра §6). Реализованы `followup_window_ms`, `end_pause_ms` (650–900 мс), расширение паузы на незавершённых союзах/предлогах (`clause_continuation_pause_ms`), `dictation_mode`, гейтинг `PartialTranscript` строго после `WakeConfirmed`, локальный read-only `SpeculativeContextTracker` с инвалидацией при пересмотре гипотезы и отправка единственного `InboundMessage { channel: Channel::Voice }` в `CoreHandle::submit` (или `CoreHandle::cancel` для «Джарвис, стоп» без обращения к LLM).
+- `src/voice/audio_io.rs` и `src/adapters/cli.rs`: трейт `AudioInputSource` (`WavFileInputSource` на `hound` с downmix и ресемплингом в 16 кГц mono, `InMemoryAudioInputSource`) и команда CLI `jarvis voice replay <файл.wav>`.
+- `tests/stage8_stt_pipeline_and_replay_tests.rs`: все 8 интеграционных и регрессионных тестов зелёные.
 
-Не сделано (предмет Этапа 8 и последующих этапов):
-- Этап 8: финальный STT (`StreamingRecognizer` / `OfflineRecognizer`) на захваченном `CapturedVoiceQuery`, нормализация числительных/команд и отправка `InboundMessage { channel: Channel::Voice }` в `CoreHandle::submit`.
-- Этапы 9 (TTS Piper и координация `Speaking`), 10 (AEC и barge-in), 11, 12A, 12B.
+Не сделано (предмет Этапа 9 и последующих этапов):
+- Этап 9: синтез речи TTS (Piper с русским голосом), подготовка текста для озвучки (фильтрация кода/URL/таблиц, запрет произнесения слова «Джарвис» для защиты от самоактивации через колонки) и связка очереди воспроизведения TTS с `VoiceSessionPipeline::update_downstream_lifecycle`.
+- Этапы 10 (AEC и barge-in), 11, 12A, 12B.
 
-Ветка/тег: `stage-7b` → `main` / `done-7b`.
+Ветка/тег: `stage-8` → `main` / `done-8`.
 
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
 - `ADR-0003`: автономный планировщик `JobScheduler` на `jiff` с leases и идемпотентной доставкой.
 
-Ловушки для Этапа 8:
-- Граница начала текста запроса в `AudioHistory` берётся строго из `CapturedVoiceQuery::query_start_sample` (`WakeAnchor::wake_end_sample`), чтобы само слово «Джарвис» не дублировалось в тексте запроса к LLM, но и первые слоги запроса не терялись.
-- Повторное распознавание окна offline-моделью не называть streaming-интерфейсом (`StreamingRecognizer` и `OfflineRecognizer` — разные трейты, Приложение А).
+Ловушки для Этапа 9:
+- У владельца КОЛОНКИ (не наушники, §4 Ядра): TTS никогда не должен произносить слово «Джарвис», а текущая озвучиваемая фраза должна передаваться в `VoiceSessionPipeline::update_downstream_lifecycle(..., current_tts_utterance)` для `EchoTextFilter` и повышенного порога `speaking_threshold`.
+- Статус `VoiceState::Speaking` не должен сбрасываться в `Standby` между предложениями одного ответа, пока `tts_generation_active == true` или очередь воспроизведения не пуста.
 
-Первый шаг следующей части (Этап 8):
-- В новом чате прочитать `Ядро.md`, `8.md`, `для этапа 7-12.md`, `docs/api_notes/sherpa-onnx.md`, `docs/FILE_MAP.md`, `docs/HANDOFF.md`, `docs/IMPLEMENTATION_STATUS.md` и выдать план Этапа 8 без кода.
+Первый шаг следующей части (Этап 9):
+- В новом чате прочитать `Ядро.md`, `9.md`, `для этапа 7-12.md`, `docs/FILE_MAP.md`, `docs/HANDOFF.md`, `docs/IMPLEMENTATION_STATUS.md` и выдать план Этапа 9 без кода.

@@ -1,6 +1,85 @@
+﻿# config/default.toml
+[llm]
+base_url = "http://127.0.0.1:8080"
+declared_ctx = 8192
+profile = "auto-detected"
+model_gguf_path = 'C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf'
+# llama_server_exe = 'C:\path\to\llama-server.exe'
+connect_timeout_ms = 5000
+read_timeout_ms = 30000
+overall_timeout_ms = 180000
+cancel_grace_timeout_ms = 3000
+max_sse_event_bytes = 262144
+max_response_bytes = 4194304
+
+[limits]
+admission_queue_capacity = 64
+control_queue_capacity = 16
+active_interactive_queue_capacity = 8
+user_queue_capacity = 32
+speculative_queue_capacity = 16
+background_queue_capacity = 64
+aging_promote_after_streak = 5
+max_bg_restarts_without_progress = 3
+max_tool_steps = 6
+max_identical_failed_args = 2
+max_tool_result_bytes = 65536
+max_input_tokens = 4096
+max_output_tokens = 2048
+max_reasoning_tokens = 1536
+max_tool_result_tokens = 512
+total_budget_tokens = 8192
+tokio_worker_threads = 4
+
+[cpu_pool]
+short_workers = 2
+heavy_workers = 2
+short_queue_capacity = 32
+heavy_queue_capacity = 16
+
+[storage]
+db_path = "data/sqlite/jarvis.db"
+writer_queue_capacity = 128
+reader_pool_size = 4
+busy_timeout_ms = 5000
+enable_wal = true
+wal_autocheckpoint_pages = 1000
+max_wal_size_bytes = 67108864
+
+[telemetry]
+log_level = "info"
+log_dir = "logs"
+log_prompts = false
+
+[paths]
+cache_dir = "data/cache"
+compatibility_doc_path = "docs/COMPATIBILITY.md"
+
+[web]
+default_deadline_ms = 8000
+max_parallel_queries = 3
+fast_max_sources = 5
+standard_max_sources = 10
+research_max_sources = 16
+default_max_evidence_tokens = 1536
+
+[web.searxng]
+enabled = true
+base_url = "http://127.0.0.1:8888"
+default_language = "ru"
+categories = ["general"]
+safesearch = 0
+request_timeout_ms = 3500
+max_retries = 1
+rate_limit_per_sec = 5
+
+[web.duckduckgo_html]
+enabled = false
+endpoint_url = "https://html.duckduckgo.com/html/"
+request_timeout_ms = 4000
+min_interval_ms = 1100
 [voice]
 enabled = false
-# preferred_input_device = "Microphone"
 callback_ring_capacity_samples = 96000
 dsp_chunk_frames = 1024
 history_duration_secs = 30
@@ -15,7 +94,7 @@ min_silence_duration_secs = 0.35
 min_speech_duration_secs = 0.15
 max_speech_duration_secs = 30.0
 window_size_samples = 512
-buffer_size_secs = 1.0
+buffer_size_secs = 30.0
 num_threads = 1
 
 [voice.features]
@@ -58,3 +137,26 @@ default_speaker = "owner"
 default_distance_cm = 50
 default_noise = "quiet"
 wake_sample_duration_ms = 2000
+
+[voice.stt]
+primary_backend = "giga_am_offline"
+enable_streaming_partials = true
+tone_model_key = "tone_ctc_ru_8k"
+tone_tokens_key = "tone_ctc_ru_tokens"
+tone_chunk_ms = 300
+gigaam_encoder_key = "gigaam_v2_encoder"
+gigaam_decoder_key = "gigaam_v2_decoder"
+gigaam_joiner_key = "gigaam_v2_joiner"
+gigaam_tokens_key = "gigaam_v2_tokens"
+num_threads = 2
+
+[voice.session]
+followup_window_ms = 4000
+pre_roll_ms = 500
+min_speech_ms = 180
+hangover_ms = 220
+end_pause_ms = 750
+clause_continuation_pause_ms = 1250
+max_duration_ms = 15000
+dictation_mode = false
+dictation_end_pause_ms = 1800
