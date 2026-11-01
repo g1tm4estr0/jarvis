@@ -1,7 +1,7 @@
 <!-- docs/IMPLEMENTATION_STATUS.md -->
 # Статус реализации Jarvis (IMPLEMENTATION_STATUS)
 
-Обновлено: Этап 7B (`done-7b`).
+Обновлено: Этап 9 (`done-9`).
 
 ## Готовность этапов (порядок §11 Ядра)
 
@@ -23,4 +23,5 @@
 | **7A** | `done` | Пункты 1–3 этапа 7 + Silero VAD (`src/voice/{mod,device,callback,dsp,history,vad}.rs`): согласование форматов `cpal` без требования нативных 16 кГц, детекция потери/смены устройства (`VoiceState::DeviceError`), RT-safe callback на `rtrb` (`OverflowPolicy::DropNewest`), `Downmixer` + `StatefulResampler16k` (`rubato`), 30-секундное кольцо `AudioHistory` с `pre-roll` и `StreamRangeCursor`, контракт `Vad` (`SherpaSileroVad` + `EnergyGateVad`), выписки `docs/api_notes/{sherpa-onnx,tract-onnx}.md` и тесты `stage7a_audio_pipeline_and_vad_tests`. |
 | **7B** | `done` | Пункты 4–7 этапа 7 (`src/voice/{features,matcher,wake,training,metrics}.rs`, `config/wake_ru.toml`, `tools/kws/*`): версионированные лог-мел признаки `FeatureConfigV1` + `WakeDecisionGate`, `WakeMatcher` с нормализацией (`ё->е`, `дж/ж/ч`), проверкой ведущей позиции (`leading`), отсевом похожих слов и анти-эхо фильтром `EchoTextFilter` во время `Speaking`, `WakeDetector` (`OwwWake` на `tract-onnx`, `AsrTextWake` на `sherpa-onnx` с лимитом `asr_duty_cycle_max`), `WakePipeline` (режимы `both`/`oww`/`asr_text`/`either`, автоматический захват запроса и голосовая отмена «Джарвис, стоп»), CLI `jarvis training record` и `jarvis voice evaluate`, отчёт `WakeQualityReport` (FAR/час, FRR, латентность) и тесты `stage7b_wake_pipeline_training_and_metrics_tests`. |
 | **8** | `done` | Раздельные контракты `StreamingRecognizer` и `OfflineRecognizer` (`src/voice/stt.rs`), кандидаты `ToneStreamingRecognizer` (8 кГц CTC + `StatefulResampler16kTo8k` с антиалиасинговой фильтрацией и `flush`/`reset`) и `GigaAmOfflineRecognizer` (16 кГц) со статусом `Disabled` при отсутствии весов, `VoiceTranscriptNormalizer` (`src/voice/normalizer.rs`), подменяемый `AudioInputSource` (`src/voice/audio_io.rs`), автомат `VoiceSessionPipeline` (`src/voice/pipeline.rs`, внутренние `Endpointing`/`Submitted`/`ReadyForNextWake` без утечки в `UiEvent`, гейтинг `PartialTranscript` и `SpeculativeContextTracker`), CLI `jarvis voice replay <файл.wav>` и тесты `stage8_stt_pipeline_and_replay_tests`. |
-| **9..12B** | `planned` | TTS Piper и анти-эхо координация `Speaking` (9), AEC и barge-in (10), файловые/системные навыки (11), релизная стабилизация (12A, 12B). |
+| **9** | `done` | Входной контракт `ResponseSegment` после gate (`src/voice/playback.rs`), потоковый `StatefulSentenceSplitter` и нормализатор `TtsTextNormalizer` + `config/phonetics_ru.toml` с защитой от произнесения «Джарвис» (`src/voice/tts_normalizer.rs`), дисковый кэш `TtsAudioCache` с метаданными формата (`src/voice/tts_cache.rs`), трейт `TtsEngine` и `PiperEngine` с правилом оценки кандидатов по RAM ≤ 600 МБ (`src/voice/tts.rs`), мгновенная отмена по `GenerationId`, reference-сигнал для AEC, CLI `jarvis voice speak` и тесты `stage9_tts_normalizer_playback_and_cancel_tests`. |
+| **10..12B** | `planned` | AEC и barge-in (10), файловые/системные навыки (11), релизная стабилизация (12A, 12B). |
