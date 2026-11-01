@@ -191,6 +191,7 @@ struct PlaybackInnerState {
     pending_phrases: VecDeque<(RequestId, GenerationId, String)>,
     current_tts_utterance: Option<String>,
     aec_reference_16k: VecDeque<f32>,
+    speech_gain: f32,
     last_logical_stop_latency_ms: Option<u64>,
     last_audible_stop_latency_ms: Option<u64>,
 }
@@ -239,6 +240,7 @@ impl TtsPlaybackController {
                 pending_phrases: VecDeque::new(),
                 current_tts_utterance: None,
                 aec_reference_16k: VecDeque::new(),
+                speech_gain: 1.0,
                 last_logical_stop_latency_ms: None,
                 last_audible_stop_latency_ms: None,
             }),
@@ -435,6 +437,16 @@ impl TtsPlaybackController {
         }
     }
 
+    /// Устанавливает коэффициент усиления / ducking TTS (`0.1..=1.0`, п. 3 `10.md`).
+    pub fn set_speech_gain(&self, gain: f32) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.speech_gain = gain.clamp(0.1, 1.0);
+    }
+
+    pub fn speech_gain(&self) -> f32 {
+        self.inner.lock().unwrap().speech_gain
+    }
+
     /// Возвращает накопленный reference-сигнал PCM (16 кГц mono) для AEC этапа 10.
     pub fn drain_aec_reference_16k(&self, max_samples: usize) -> Vec<f32> {
         let mut guard = self.inner.lock().unwrap();
@@ -600,13 +612,22 @@ impl TtsPlaybackController {
             }
         }
 
+        let speech_gain = self.inner.lock().unwrap().speech_gain;
+        let gained_mono: Vec<f32> = if (speech_gain - 1.0).abs() > 1e-4 {
+            mono_samples
+                .iter()
+                .map(|&s| (s * speech_gain).clamp(-1.0, 1.0))
+                .collect()
+        } else {
+            mono_samples
+        };
+
         // Ресемплинг к формату устройства (выполняется здесь, в worker-потоке, НЕ в RT-callback!)
-        let device_mono = resample_linear_f32(&mono_samples, src_rate, dev_format.sample_rate_hz);
+        let device_mono = resample_linear_f32(&gained_mono, src_rate, dev_format.sample_rate_hz);
         let device_interleaved = upmix_mono_to_channels(&device_mono, dev_format.channels);
 
-        // Также готовим 16 кГц mono reference-сигнал для AEC этапа 10
-        let aec_16k = resample_linear_f32(&mono_samples, src_rate, INTERNAL_SAMPLE_RATE);
-
+        // Также готовим 16 кГц mono reference-сигнал для AEC этапа 10 (с тем же speech_gain!)
+        let aec_16k = resample_linear_f32(&gained_mono, src_rate, INTERNAL_SAMPLE_RATE);
         if let Err(e) = self.sink.enqueue_device_pcm(generation, &device_interleaved) {
             self.output_device_failures.fetch_add(1, Ordering::Relaxed);
             return Err(SegmentSpeechRejection::OutputDeviceUnavailable {

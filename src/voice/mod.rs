@@ -1,9 +1,11 @@
 // src/voice/mod.rs
 //! Подсистема аудиовхода, RT-safe callback, DSP-ресемплинга, кольцевого буфера
 //! `AudioHistory`, `Vad`, wake-конвейера «Джарвис», финального STT (`StreamingRecognizer` /
-//! `OfflineRecognizer`), нормализации речи и автомата голосовой сессии (Этап 7A + 7B + 8).
+//! `OfflineRecognizer`), нормализации речи, автомата голосовой сессии, TTS и AEC/barge-in (Этапы 7A..10).
 
+pub mod aec;
 pub mod audio_io;
+pub mod barge_in;
 pub mod callback;
 pub mod device;
 pub mod dsp;
@@ -30,8 +32,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use aec::{
+    build_echo_canceller, AecBackendChoice, AecBackendMetadata, AecConfig, AecFrameOutput,
+    EchoCanceller, EchoReferenceTimeline, NlmsEchoCanceller, PassthroughEchoCanceller,
+    ScriptedEchoCanceller, TimelineSyncSnapshot, WindowsVoiceDspProbeBackend,
+    AEC_DEFAULT_FRAME_SAMPLES, AEC_SAMPLE_RATE_HZ,
+};
 pub use audio_io::{
     AudioInputSource, AudioSourceKind, InMemoryAudioInputSource, WavFileInputSource,
+};
+pub use barge_in::{
+    BargeInDecision, BargeInEvaluationReport, BargeInTriggerReason, DoubleTalkCorpusCase,
+    DoubleTalkScenarioKind, DuplexConfig, DuplexDiagnosticsSnapshot, DuplexMode,
+    DuplexVoiceController, FreeBargeInConfig,
 };
 pub use callback::{
     process_callback_f32, process_callback_i16, process_callback_u16, CallbackTelemetry,
@@ -118,7 +131,7 @@ pub const DEFAULT_HISTORY_DURATION_SECS: u32 = 30;
 /// Предварительный отступ (pre-roll) до начала wake-слова по умолчанию (500 мс).
 pub const DEFAULT_PRE_ROLL_MS: u32 = 500;
 
-/// Конфигурация голосового тракта Этапа 7 + 8 (`[voice]` в `config/default.toml`).
+/// Конфигурация голосового тракта Этапов 7..10 (`[voice]` в `config/default.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
@@ -159,6 +172,9 @@ pub struct VoiceConfig {
     /// Конфигурация синтеза речи TTS и воспроизведения (Этап 9, `9.md`).
     #[serde(default)]
     pub tts: TtsConfig,
+    /// Конфигурация дуплекса, полудуплекса, AEC и barge-in (Этап 10, `10.md`).
+    #[serde(default)]
+    pub duplex: DuplexConfig,
 }
 
 impl Default for VoiceConfig {
@@ -179,13 +195,14 @@ impl Default for VoiceConfig {
             stt: SttConfig::default(),
             session: VoiceSessionConfig::default(),
             tts: TtsConfig::default(),
+            duplex: DuplexConfig::default(),
         }
     }
 }
 impl Eq for VoiceConfig {}
 
 impl VoiceConfig {
-    /// Валидация параметров аудиоконвейера, признаков, wake-режимов, Training, STT и сессии.
+    /// Валидация параметров аудиоконвейера, признаков, wake-режимов, Training, STT, сессии, TTS и дуплекса.
     pub fn validate(&self) -> Result<(), String> {
         if self.callback_ring_capacity_samples < 512 {
             return Err(
@@ -218,6 +235,7 @@ impl VoiceConfig {
         self.stt.validate()?;
         self.session.validate()?;
         self.tts.validate()?;
+        self.duplex.validate()?;
         Ok(())
     }
 
@@ -309,7 +327,7 @@ pub struct AudioPipelineMetrics {
     pub history_wraparound_count: u64,
 }
 
-/// Ошибки аудиовхода, DSP, `AudioHistory`, `Vad`, `Wake`, `STT`, `AudioInputSource` и `Training`.
+/// Ошибки аудиовхода, DSP, `AudioHistory`, `Vad`, `Wake`, `STT`, `AEC`, `AudioInputSource` и `Training`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VoiceError {
     #[error("no audio input device available: {0}")]
@@ -346,6 +364,8 @@ pub enum VoiceError {
     Wake(String),
     #[error("STT error: {0}")]
     Stt(String),
+    #[error("AEC / duplex error: {0}")]
+    Aec(String),
     #[error("audio input source error at '{path}': {reason}")]
     AudioSource { path: String, reason: String },
     #[error("training recorder error at '{path}': {reason}")]

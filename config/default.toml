@@ -193,3 +193,29 @@ max_entries = 512
 max_ram_overhead_mb = 600
 min_free_system_ram_mb = 2048
 owner_approved_listening_check = false
+
+[voice.duplex]
+mode = "SpeakersHalfDuplexWake"
+tts_ducking_gain = 0.72
+max_false_interruptions_per_hour = 1.0
+auto_downgrade_on_high_far = true
+
+[voice.duplex.aec]
+backend = "NlmsAdaptive"
+frame_samples = 160
+filter_length_samples = 640
+max_delay_ms = 250
+nlms_step_size = 0.35
+nlms_regularization = 0.0001
+double_talk_hold_frames = 8
+nlp_attenuation_db = 12.0
+max_clock_drift_ppm = 500.0
+discontinuity_gap_samples = 3200
+
+[voice.duplex.free_barge_in]
+enabled = false
+min_speech_duration_ms = 280
+vad_hysteresis_hold_frames = 3
+max_residual_echo_ratio = 0.42
+min_erle_db = 6.0
+min_energy_above_echo_db = 3.0
