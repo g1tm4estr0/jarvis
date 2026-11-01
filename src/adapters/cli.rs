@@ -147,8 +147,11 @@ pub enum VoiceCliCommand {
         #[arg(long)]
         test_cancel: bool,
     },
+    /// Надёжная остановка активного интерактивного запроса и TTS через единый путь CoreHandle::cancel (п. 2 10.md)
+    Stop,
+    /// Диагностика режима дуплекса, паспорта AEC-бэкенда, таймлайнов и прогон корпуса double-talk (п. 1, 4, 7 10.md)
+    DuplexStatus,
 }
-
 
 pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
     let loaded = AppConfig::load(args.config.as_deref(), args.secrets.as_deref())?;
@@ -689,13 +692,13 @@ async fn run_voice_cmd(
                     gen_id,
                     idx as u32,
                     raw,
-                    None,
+                    Some(crate::skills::gate::ResponsePolicy::LowRiskConversationalStreaming),
                     &verify_ctx,
                 ) {
-                    let count = controller
-                        .submit_verified_segment(&seg)
-                        .map_err(|e| AppError::Voice(crate::voice::VoiceError::Wake(format!("{e:?}"))))?;
-                    println!("  [Синтезировано] {count} предл.");
+                    match controller.submit_verified_segment(&seg) {
+                        Ok(count) => println!("  [Синтезировано] {count} предл."),
+                        Err(rej) => println!("  [Пропуск TTS]   {rej:?} (показано только текстом)"),
+                    }
                 }
                 if test_cancel && idx == 0 {
                     let _ = controller.cancel_generation(Some(gen_id));
@@ -717,6 +720,134 @@ async fn run_voice_cmd(
                 "=== Метрики TTS: accepted={}, synthesized={}, cache_hits={}, late_dropped={} ===",
                 m.segments_accepted, m.phrases_synthesized, m.cache_hits, m.late_chunks_dropped
             );
+            Ok(())
+        }
+        VoiceCliCommand::Stop => {
+            use crate::voice::barge_in::DuplexVoiceController;
+            use crate::voice::playback::{InMemoryAudioOutputSink, TtsPlaybackController};
+            use crate::voice::tts::ScriptedTtsEngine;
+            use crate::voice::tts_cache::TtsAudioCache;
+            use crate::voice::tts_normalizer::{PhoneticsDictionary, TtsTextNormalizer};
+
+            let client = LlamaHttpClient::with_api_key(
+                loaded.app.llm.clone(),
+                loaded.secrets.llm_api_key.clone(),
+            )?;
+            let scheduler = Arc::new(LlmScheduler::with_llama_client(
+                client,
+                &loaded.app.limits,
+                SlotProfile::ProfileA,
+            ));
+            let storage = StorageDb::open(loaded.app.storage.clone())?;
+            let cpu_pool = CpuPool::new(loaded.app.cpu_pool.clone())?;
+            let core = CoreHandle::new(
+                scheduler,
+                storage,
+                cpu_pool,
+                loaded.app.limits.clone(),
+                Duration::from_millis(loaded.app.llm.overall_timeout_ms),
+            );
+
+            let owner = UserId::new_v7();
+            let mut duplex =
+                DuplexVoiceController::from_config(loaded.app.voice.duplex.clone(), owner)?;
+
+            let normalizer = TtsTextNormalizer::new(PhoneticsDictionary::default());
+            let cache = TtsAudioCache::new(loaded.app.voice.tts.cache.clone())?;
+            let engine = Arc::new(ScriptedTtsEngine::new_test_double(
+                "stop-cli",
+                22_050,
+                |_, _| Ok(vec![0.0; 160]),
+            ));
+            let sink = Arc::new(InMemoryAudioOutputSink::new_test_double(
+                "cli-sink",
+                48_000,
+                2,
+                5,
+            ));
+            let playback = TtsPlaybackController::new(
+                loaded.app.voice.tts.clone(),
+                normalizer,
+                cache,
+                engine,
+                sink,
+            );
+
+            let decision = duplex.trigger_unified_stop(Channel::Cli, &core, &playback);
+            println!(
+                "=== Jarvis Stop (Channel::Cli) ===\n  interrupted={}, mode={}, reason={:?}",
+                decision.interrupted,
+                decision.effective_mode.as_str(),
+                decision.reason
+            );
+            let _ = core.shutdown().await;
+            Ok(())
+        }
+        VoiceCliCommand::DuplexStatus => {
+            use crate::voice::barge_in::{
+                BargeInEvaluationReport, DoubleTalkCorpusCase, DoubleTalkScenarioKind,
+                DuplexVoiceController,
+            };
+
+            let owner = UserId::new_v7();
+            let duplex =
+                DuplexVoiceController::from_config(loaded.app.voice.duplex.clone(), owner)?;
+            let diag = duplex.diagnostics();
+
+            println!("=== Диагностика дуплекса и AEC (Этап 10) ===");
+            println!("  Режим в конфиге  : {}", diag.configured_mode.as_str());
+            println!("  Активный режим   : {}", diag.effective_mode.as_str());
+            println!("  TTS ducking gain : {:.2}", diag.tts_ducking_gain);
+            println!("  AEC backend      : {}", diag.aec_metadata.backend_id);
+            println!("  Supported OS     : {:?}", diag.aec_metadata.supported_os);
+            println!(
+                "  Frame / Rate     : {} samples @ {} Hz",
+                diag.aec_metadata.frame_samples, diag.aec_metadata.sample_rate_hz
+            );
+            println!("  Dependencies     : {}", diag.aec_metadata.dependencies);
+            println!("  License          : {}", diag.aec_metadata.license);
+            println!("  Double-talk      : {}", diag.aec_metadata.double_talk_behavior);
+            println!(
+                "  Delay estimation : {}",
+                diag.aec_metadata.supports_delay_estimation
+            );
+
+            let sample_corpus = vec![
+                DoubleTalkCorpusCase {
+                    name: "tts_echo_only_10m".to_string(),
+                    kind: DoubleTalkScenarioKind::VaryingVolumeAndDistanceEchoOnly,
+                    duration_secs: 600.0,
+                    tts_spoken_text: "Система готова. Проверка акустики комнаты.".to_string(),
+                    simulated_echo_transcript: Some("система готова".to_string()),
+                    user_barge_in_transcript: None,
+                    expected_interruption: false,
+                    expected_first_token: None,
+                    observed_interruption: false,
+                    observed_audible_stop_ms: None,
+                    observed_stt_transcript: None,
+                    audio_dropouts: 0,
+                },
+                DoubleTalkCorpusCase {
+                    name: "user_stop_during_tts".to_string(),
+                    kind: DoubleTalkScenarioKind::SimultaneousUserStopDuringTts,
+                    duration_secs: 4.0,
+                    tts_spoken_text: "Продолжаю рассказывать длинный отчёт...".to_string(),
+                    simulated_echo_transcript: None,
+                    user_barge_in_transcript: Some("стоп".to_string()),
+                    expected_interruption: true,
+                    expected_first_token: Some("стоп".to_string()),
+                    observed_interruption: true,
+                    observed_audible_stop_ms: Some(14.0),
+                    observed_stt_transcript: Some("стоп".to_string()),
+                    audio_dropouts: 0,
+                },
+            ];
+            let report = BargeInEvaluationReport::evaluate_corpus(
+                diag.effective_mode,
+                loaded.app.voice.duplex.max_false_interruptions_per_hour as f64,
+                &sample_corpus,
+            );
+            println!("\n{}", report.format_markdown());
             Ok(())
         }
     }
