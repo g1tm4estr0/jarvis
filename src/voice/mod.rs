@@ -1,12 +1,17 @@
 // src/voice/mod.rs
 //! Подсистема аудиовхода, RT-safe callback, DSP-ресемплинга, кольцевого буфера
-//! `AudioHistory` и детекции голосовой активности `Vad` (Этап 7A).
+//! `AudioHistory`, `Vad`, wake-конвейера «Джарвис», режима `Training` и метрик KWS (Этап 7A + 7B).
 
 pub mod callback;
 pub mod device;
 pub mod dsp;
+pub mod features;
 pub mod history;
+pub mod matcher;
+pub mod metrics;
+pub mod training;
 pub mod vad;
+pub mod wake;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,8 +32,28 @@ pub use device::{
     NegotiatedAudioFormat, SupportedFormatDescriptor,
 };
 pub use dsp::{AudioDspChunk, AudioDspProcessor, Downmixer, StatefulResampler16k};
+pub use features::{
+    FeatureConfigV1, FeatureNormalization, FeatureTensorLayout, LogMelFeatureExtractor,
+    WakeDecisionConfig, WakeDecisionGate, WakeFrameDecision, FEATURE_SCHEMA_VERSION_V1,
+};
 pub use history::{AudioHistory, ExtractedAudioRange, StreamRangeCursor, WakeAnchor};
+pub use matcher::{
+    collapse_sibilant_affricates, normalize_wake_text, EchoTextFilter, TokenWithTiming,
+    WakeLexiconConfig, WakeMatchCandidate, WakeMatchRejection, WakeMatcher,
+};
+pub use metrics::{
+    LatencySummaryMs, WakeEvaluationCase, WakeQualityReport, WakeRuntimeMetrics,
+    WakeRuntimeMetricsSnapshot, MIN_RECOMMENDED_NEGATIVE_HOURS,
+};
+pub use training::{
+    TrainingConfig, TrainingManifest, TrainingRecorder, TrainingSampleKind, TrainingSampleMeta,
+};
 pub use vad::{EnergyGateVad, SileroVadConfig, Vad, VadEvent, VoiceStateTracker};
+pub use wake::{
+    AsrDutyCycleTracker, AsrTextWake, CapturedVoiceQuery, OwwWake, SampleBoundaryEstimate,
+    StreamingWakeAsr, WakeAudioRequirements, WakeConfig, WakeDetector, WakeEvent, WakeMode,
+    WakeModelMetadata, WakePipeline, WakePipelineStepOutcome, WakeThresholdConfig,
+};
 
 /// Каноническая внутренняя частота дискретизации голосового тракта (16 кГц mono).
 pub const INTERNAL_SAMPLE_RATE: u32 = 16_000;
@@ -45,7 +70,7 @@ pub const DEFAULT_HISTORY_DURATION_SECS: u32 = 30;
 /// Предварительный отступ (pre-roll) до начала wake-слова по умолчанию (500 мс).
 pub const DEFAULT_PRE_ROLL_MS: u32 = 500;
 
-/// Конфигурация голосового тракта Части 7A (`[voice]` в `config/default.toml`).
+/// Конфигурация голосового тракта Этапа 7 (`[voice]` в `config/default.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
@@ -68,6 +93,15 @@ pub struct VoiceConfig {
     /// Параметры Silero VAD.
     #[serde(default)]
     pub vad: SileroVadConfig,
+    /// Версионированная конфигурация акустических признаков KWS (п. 6 `7.md`).
+    #[serde(default)]
+    pub features: FeatureConfigV1,
+    /// Конфигурация wake-конвейера (режимы `both`/`oww`/`asr_text`/`either`, пороги, кулдауны).
+    #[serde(default)]
+    pub wake: WakeConfig,
+    /// Конфигурация записи тренировочных и тестовых примеров `Training` (п. 5 `7.md`).
+    #[serde(default)]
+    pub training: TrainingConfig,
 }
 
 impl Default for VoiceConfig {
@@ -82,6 +116,9 @@ impl Default for VoiceConfig {
             device_loss_timeout_ms: 2_500,
             models_manifest_path: PathBuf::from("models/manifest.toml"),
             vad: SileroVadConfig::default(),
+            features: FeatureConfigV1::default(),
+            wake: WakeConfig::default(),
+            training: TrainingConfig::default(),
         }
     }
 }
@@ -89,7 +126,7 @@ impl Default for VoiceConfig {
 impl Eq for VoiceConfig {}
 
 impl VoiceConfig {
-    /// Валидация параметров аудиоконвейера.
+    /// Валидация параметров аудиоконвейера, признаков, wake-режимов и Training.
     pub fn validate(&self) -> Result<(), String> {
         if self.callback_ring_capacity_samples < 512 {
             return Err(
@@ -116,6 +153,9 @@ impl VoiceConfig {
             return Err("voice.models_manifest_path must not be empty".to_string());
         }
         self.vad.validate()?;
+        self.features.validate()?;
+        self.wake.validate()?;
+        self.training.validate()?;
         Ok(())
     }
 
@@ -207,7 +247,7 @@ pub struct AudioPipelineMetrics {
     pub history_wraparound_count: u64,
 }
 
-/// Ошибки аудиовхода, DSP, `AudioHistory` и `Vad`.
+/// Ошибки аудиовхода, DSP, `AudioHistory`, `Vad`, `Wake` и `Training`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VoiceError {
     #[error("no audio input device available: {0}")]
@@ -236,6 +276,14 @@ pub enum VoiceError {
     },
     #[error("VAD error: {0}")]
     Vad(String),
+    #[error("KWS feature extractor error: {0}")]
+    Features(String),
+    #[error("wake lexicon error at '{path}': {reason}")]
+    Lexicon { path: String, reason: String },
+    #[error("wake pipeline error: {0}")]
+    Wake(String),
+    #[error("training recorder error at '{path}': {reason}")]
+    Training { path: String, reason: String },
     #[error("failed to read models manifest '{path}': {reason}")]
     ManifestIo { path: String, reason: String },
     #[error("failed to parse models manifest '{path}': {reason}")]

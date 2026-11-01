@@ -1,80 +1,60 @@
-# config/default.toml
-[llm]
-base_url = "http://127.0.0.1:8080"
-declared_ctx = 8192
-profile = "auto-detected"
-model_gguf_path = 'C:\Users\user\.cache\huggingface\hub\models--jc-builds--Qwen3.5-9B-Q4_K_M-GGUF\snapshots\633bbf7e94e0cfa510b019bf18ea0bdfcb16f98a\Qwen3.5-9B-Q4_K_M.gguf'
-# llama_server_exe = 'C:\path\to\llama-server.exe'
-connect_timeout_ms = 5000
-read_timeout_ms = 30000
-overall_timeout_ms = 180000
-cancel_grace_timeout_ms = 3000
-max_sse_event_bytes = 262144
-max_response_bytes = 4194304
-
-[limits]
-admission_queue_capacity = 64
-control_queue_capacity = 16
-active_interactive_queue_capacity = 8
-user_queue_capacity = 32
-speculative_queue_capacity = 16
-background_queue_capacity = 64
-aging_promote_after_streak = 5
-max_bg_restarts_without_progress = 3
-max_tool_steps = 6
-max_identical_failed_args = 2
-max_tool_result_bytes = 65536
-max_input_tokens = 4096
-max_output_tokens = 2048
-max_reasoning_tokens = 1536
-max_tool_result_tokens = 512
-total_budget_tokens = 8192
-tokio_worker_threads = 4
-
-[cpu_pool]
-short_workers = 2
-heavy_workers = 2
-short_queue_capacity = 32
-heavy_queue_capacity = 16
-
-[storage]
-db_path = "data/sqlite/jarvis.db"
-writer_queue_capacity = 128
-reader_pool_size = 4
-busy_timeout_ms = 5000
-enable_wal = true
-wal_autocheckpoint_pages = 1000
-max_wal_size_bytes = 67108864
-
-[telemetry]
-log_level = "info"
-log_dir = "logs"
-log_prompts = false
-
-[paths]
-cache_dir = "data/cache"
-compatibility_doc_path = "docs/COMPATIBILITY.md"
-
-[web]
-default_deadline_ms = 8000
-max_parallel_queries = 3
-fast_max_sources = 5
-standard_max_sources = 10
-research_max_sources = 16
-default_max_evidence_tokens = 1536
-
-[web.searxng]
-enabled = true
-base_url = "http://127.0.0.1:8888"
-default_language = "ru"
-categories = ["general"]
-safesearch = 0
-request_timeout_ms = 3500
-max_retries = 1
-rate_limit_per_sec = 5
-
-[web.duckduckgo_html]
+[voice]
 enabled = false
-endpoint_url = "https://html.duckduckgo.com/html/"
-request_timeout_ms = 4000
-min_interval_ms = 1100
+# preferred_input_device = "Microphone"
+callback_ring_capacity_samples = 96000
+dsp_chunk_frames = 1024
+history_duration_secs = 30
+pre_roll_ms = 500
+device_loss_timeout_ms = 2500
+models_manifest_path = "models/manifest.toml"
+
+[voice.vad]
+model_manifest_key = "silero_vad"
+threshold = 0.5
+min_silence_duration_secs = 0.35
+min_speech_duration_secs = 0.15
+max_speech_duration_secs = 30.0
+window_size_samples = 512
+buffer_size_secs = 1.0
+num_threads = 1
+
+[voice.features]
+schema_version = 1
+sample_rate = 16000
+stft_window_samples = 400
+stft_hop_samples = 160
+fft_size = 512
+mel_bins = 32
+classifier_window_ms = 1200
+classifier_step_ms = 80
+normalization = "open_wake_word_scale"
+layout = "batch_frames_bins"
+
+[voice.wake]
+mode = "both"
+lexicon_path = "config/wake_ru.toml"
+oww_model_manifest_key = "oww_jarvis"
+asr_model_manifest_key = "sherpa_asr_ru"
+confirm_window_ms = 1800
+asr_duty_cycle_max = 0.25
+followup_window_ms = 4000
+end_of_query_silence_ms = 800
+max_query_duration_ms = 15000
+
+[voice.wake.decision]
+threshold = 0.55
+speaking_threshold = 0.78
+consecutive_detections = 2
+hysteresis_release_threshold = 0.35
+cooldown_after_wake_ms = 1800
+cooldown_after_tts_ms = 600
+score_is_calibrated_probability = false
+
+[voice.training]
+enabled = true
+output_dir = "data/kws_samples"
+manifest_file_name = "manifest.json"
+default_speaker = "owner"
+default_distance_cm = 50
+default_noise = "quiet"
+wake_sample_duration_ms = 2000

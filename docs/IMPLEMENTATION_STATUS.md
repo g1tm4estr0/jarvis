@@ -1,7 +1,7 @@
 <!-- docs/IMPLEMENTATION_STATUS.md -->
 # Статус реализации Jarvis (IMPLEMENTATION_STATUS)
 
-Обновлено: Этап 7A (`done-7a`).
+Обновлено: Этап 7B (`done-7b`).
 
 ## Готовность этапов (порядок §11 Ядра)
 
@@ -21,4 +21,5 @@
 | **6.5A** | `done` | Сервер `axum` на `127.0.0.1:8765` (`src/adapters/web_ui/*`), защита `Host`/`Origin`/`Sec-Fetch-Site`/локальный `data/ui_token`, поток WebSocket `{v:1, seq, type, data}` с ресинхронизацией через `GET /api/state`, генерация `docs/ui_protocol.json`, интеграция сайта в `ui/` и тесты `stage6_5a_web_ui_and_security_tests`. |
 | **6.5B** | `done` | Тонкий клиент `jarvis-overlay.exe` на Tauri v2 (`overlay/src-tauri/*`), pre-flight диагностика WebView2 и DWM прозрачности на Windows 10, управление `click-through` (`set_ignore_cursor_events`) и тесты `stage6_5b_overlay_integration_tests`. |
 | **7A** | `done` | Пункты 1–3 этапа 7 + Silero VAD (`src/voice/{mod,device,callback,dsp,history,vad}.rs`): согласование форматов `cpal` без требования нативных 16 кГц, детекция потери/смены устройства (`VoiceState::DeviceError`), RT-safe callback на `rtrb` (`OverflowPolicy::DropNewest`), `Downmixer` + `StatefulResampler16k` (`rubato`), 30-секундное кольцо `AudioHistory` с `pre-roll` и `StreamRangeCursor`, контракт `Vad` (`SherpaSileroVad` + `EnergyGateVad`), выписки `docs/api_notes/{sherpa-onnx,tract-onnx}.md` и тесты `stage7a_audio_pipeline_and_vad_tests`. |
-| **7B..12B** | `planned` | Wake-конвейер «Джарвис», `Training` и метрики FAR/FRR (7B), финальный STT и сборка голосового запроса (8), TTS и анти-эхо (9), AEC и barge-in (10), файловые/системные навыки (11), релизная стабилизация (12A, 12B). |
+| **7B** | `done` | Пункты 4–7 этапа 7 (`src/voice/{features,matcher,wake,training,metrics}.rs`, `config/wake_ru.toml`, `tools/kws/*`): версионированные лог-мел признаки `FeatureConfigV1` + `WakeDecisionGate`, `WakeMatcher` с нормализацией (`ё->е`, `дж/ж/ч`), проверкой ведущей позиции (`leading`), отсевом похожих слов и анти-эхо фильтром `EchoTextFilter` во время `Speaking`, `WakeDetector` (`OwwWake` на `tract-onnx`, `AsrTextWake` на `sherpa-onnx` с лимитом `asr_duty_cycle_max`), `WakePipeline` (режимы `both`/`oww`/`asr_text`/`either`, автоматический захват запроса и голосовая отмена «Джарвис, стоп»), CLI `jarvis training record` и `jarvis voice evaluate`, отчёт `WakeQualityReport` (FAR/час, FRR, латентность) и тесты `stage7b_wake_pipeline_training_and_metrics_tests`. |
+| **8..12B** | `planned` | Финальный STT и сборка голосового запроса (8), TTS и анти-эхо (9), AEC и barge-in (10), файловые/системные навыки (11), релизная стабилизация (12A, 12B). |

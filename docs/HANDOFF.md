@@ -1,29 +1,28 @@
 <!-- docs/HANDOFF.md -->
-# HANDOFF после Этапа 7A (Аудиоустройства, RT-Safe Callback, DSP Resampler, AudioHistory & Silero VAD)
-Сделано в Этапе 7A:
-- Созданы выписки с docs.rs в `docs/api_notes/sherpa-onnx.md` (`sherpa-onnx 2.0.1`) и `docs/api_notes/tract-onnx.md` (`tract-onnx 0.23.9`).
-- `src/voice/device.rs`: согласование формата аудиовхода `cpal` (WASAPI) без требования нативных 16 кГц (`negotiate_input_format_from_list` / `negotiate_input_format`), детектор отключения и смены устройства `DeviceLossDetector` с переводом в `VoiceState::DeviceError` и генерация секции для `docs/COMPATIBILITY.md`.
-- `src/voice/callback.rs`: RT-safe callback без аллокаций, мьютексов и синхронных логов поверх lock-free SPSC буфера `rtrb` (`SpscAudioBridge`), политика переполнения `OverflowPolicy::DropNewest` и атомарные счётчики `CallbackTelemetry` (`dropped_samples`, `overrun_events`, `sequence_number`).
-- `src/voice/dsp.rs`: выделенный тракт `Downmixer` ($N \to 1$) + `StatefulResampler16k` (`rubato::FftFixedIn`) + `AudioDspProcessor` с выдачей блоков 16 кГц mono и глобального монотонного `sample_index`.
-- `src/voice/history.rs`: 30-секундный кольцевой буфер `AudioHistory` (480 000 отсчётов @ 16 кГц) с настраиваемым `pre-roll`, фиксацией `WakeAnchor` и передачей точного диапазона в STT (`extract_exact_range`, `StreamRangeCursor`) без дубликатов и пропусков при многократном `wraparound`.
-- `src/voice/vad.rs` и `src/voice/mod.rs`: валидация `ModelsManifest` по SHA-256 без автоскачивания, трейт `voice::Vad`, `SherpaSileroVad` (`feature = "voice"`), детерминированный test double `EnergyGateVad` и `VoiceStateTracker` (`Standby ↔ SpeechDetected`).
-- `tests/stage7a_audio_pipeline_and_vad_tests.rs`: все тесты (`ring wraparound`, `rate conversion`, `device loss`, `overflow`, `vad lifecycle & manifest sha256`) зелёные.
+# HANDOFF после Этапа 7B (Wake-конвейер «Джарвис», Training, препроцессинг и метрики FAR/FRR)
+Сделано в Этапе 7B (этап 7 завершён целиком):
+- `src/voice/features.rs`: версионированная схема `FeatureConfigV1` (`schema_version = 1`, 16 кГц, окно STFT 400 / шаг 160, FFT 512, 32 mel-бина, окно классификатора 1200 мс / шаг 80 мс), инкрементальный `LogMelFeatureExtractor` и решатель `WakeDecisionGate` (совместная калибровка `threshold`, `speaking_threshold`, `consecutive_detections`, `hysteresis_release_threshold`, `cooldown`; `raw_score` явно не называется откалиброванной вероятностью).
+- `config/wake_ru.toml` и `src/voice/matcher.rs`: русская нормализация (`ё -> е`, снятие пунктуации) + фонетическая свёртка `дж/ж/ч`, проверка ведущей позиции (`leading`: начало фразы или после паузы `>= min_leading_pause_ms`), отсев похожих слов (`Джафар`, `Чарльз`, `жар весь`, `сервис`), отсев «Джарвис» в середине фразы, анти-эхо `EchoTextFilter` для состояния `VoiceState::Speaking` и детекция голосовых команд отмены («Джарвис, стоп/хватит»).
+- `src/voice/wake.rs`: контракт `WakeDetector`, `OwwWake` на чистом Rust (`tract-onnx` под `feature = "oww"` без второго C++ ORT + test-double скорер), `SherpaStreamingWakeAsr` (`feature = "voice"`, по выписке `docs/api_notes/sherpa-onnx.md`) + `ScriptedWakeAsr`, `AsrDutyCycleTracker` (лимит `wake.asr_duty_cycle_max`, «секунд ASR в минуту»), `AsrTextWake` с немедленной очисткой не-wake текста и оркестратор `WakePipeline` (режимы `both`, `oww`, `asr_text`, `either`, автоматический захват `CapturedVoiceQuery` после wake, окно `followup_window_ms`).
+- `src/voice/training.rs` и `src/adapters/cli.rs`: режим `Training` (`jarvis training record wake --count N` и `jarvis training record background --duration S`) с реальной записью с микрофона в `data/kws_samples/` (16 кГц mono PCM16 WAV через `hound` + манифест с SHA-256).
+- `src/voice/metrics.rs` и `jarvis voice evaluate`: расчёт FAR/час, FRR, задержки `p50/p95/max`, времени CPU и дельты RAM с предупреждением при длительности негативного теста `< 1 ч`.
+- `tools/kws/{pipeline.py,README.md}`: валидация манифеста, сплиты `train/val/test` по непересекающимся `(speaker, session_id)`, `negative mining`, проверка совпадения препроцессинга с `FeatureConfigV1` и экспорт кандидата в ONNX.
+- `tests/stage7b_wake_pipeline_training_and_metrics_tests.rs`: все 10 тестов зелёные.
 
-Не сделано (предмет Части 7B и последующих этапов):
-- Часть 7B: пункты 4–7 `7.md` (`WakeDetector`, `OwwWake` на `tract-onnx`, `AsrTextWake` + `WakeMatcher` с `config/wake_ru.toml`, защита от эха во время `Speaking`, CLI `jarvis training record wake/background`, каталог `tools/kws`, метрики FAR/FRR и тесты wake-конвейера).
-- Этапы 8, 9, 10, 11, 12A, 12B.
+Не сделано (предмет Этапа 8 и последующих этапов):
+- Этап 8: финальный STT (`StreamingRecognizer` / `OfflineRecognizer`) на захваченном `CapturedVoiceQuery`, нормализация числительных/команд и отправка `InboundMessage { channel: Channel::Voice }` в `CoreHandle::submit`.
+- Этапы 9 (TTS Piper и координация `Speaking`), 10 (AEC и barge-in), 11, 12A, 12B.
 
-Ветка/тег: `stage-7a` → `main` / `done-7a`.
+Ветка/тег: `stage-7b` → `main` / `done-7b`.
 
 Принятые ADR:
 - `ADR-0001`: собственный runner миграций SQLite с `schema_metadata` и SHA-256.
 - `ADR-0002`: плоский YAML-frontmatter для совместимости с Obsidian.
 - `ADR-0003`: автономный планировщик `JobScheduler` на `jiff` с leases и идемпотентной доставкой.
 
-Ловушки для Части 7B:
-- Не вызывать второй C++ ONNX Runtime (`ort`) в одном процессе с `sherpa-onnx`; `OwwWake` реализуется строго на `tract-onnx` (или через чистое Rust-ядро признаков + граф `tract-onnx`).
-- Текст, распознанный до подтверждения wake-word, никогда не сохраняется в БД, логи или UI (сохраняются только обезличенные счётчики).
-- «Джарвис» в середине фразы (без паузы `>= min_leading_pause_ms`) не должен вызывать активацию.
+Ловушки для Этапа 8:
+- Граница начала текста запроса в `AudioHistory` берётся строго из `CapturedVoiceQuery::query_start_sample` (`WakeAnchor::wake_end_sample`), чтобы само слово «Джарвис» не дублировалось в тексте запроса к LLM, но и первые слоги запроса не терялись.
+- Повторное распознавание окна offline-моделью не называть streaming-интерфейсом (`StreamingRecognizer` и `OfflineRecognizer` — разные трейты, Приложение А).
 
-Первый шаг следующей части (7B):
-- В новом чате прочитать `Ядро.md`, `7.md`, `для этапа 7-12.md`, `docs/api_notes/{sherpa-onnx,tract-onnx}.md`, `docs/FILE_MAP.md`, `docs/HANDOFF.md`, `docs/IMPLEMENTATION_STATUS.md` и выдать план Части 7B без кода.
+Первый шаг следующей части (Этап 8):
+- В новом чате прочитать `Ядро.md`, `8.md`, `для этапа 7-12.md`, `docs/api_notes/sherpa-onnx.md`, `docs/FILE_MAP.md`, `docs/HANDOFF.md`, `docs/IMPLEMENTATION_STATUS.md` и выдать план Этапа 8 без кода.

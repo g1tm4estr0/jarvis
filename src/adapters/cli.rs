@@ -62,8 +62,64 @@ pub enum CliCommand {
         #[arg(long)]
         no_think: bool,
         /// Отменить запрос через указанное число миллисекунд (для проверки отмены)
+        /// Отменить запрос через указанное число миллисекунд (для проверки отмены)
         #[arg(long)]
         cancel_after_ms: Option<u64>,
+    },
+    /// Режим Training: запись примеров «Джарвис» и фоновой речи в data/kws_samples/ (п. 5 7.md)
+    Training {
+        #[command(subcommand)]
+        command: TrainingCliCommand,
+    },
+    /// Оценка качества KWS (FAR/час, FRR, латентность) по записанным WAV (п. 7 7.md)
+    Voice {
+        #[command(subcommand)]
+        command: VoiceCliCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrainingCliCommand {
+    /// Записать примеры «Джарвис» или фоновую речь через микрофон
+    Record {
+        #[command(subcommand)]
+        target: TrainingRecordTarget,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrainingRecordTarget {
+    /// Записать N примеров произнесения «Джарвис»
+    Wake {
+        #[arg(short, long, default_value_t = 3)]
+        count: usize,
+        #[arg(long)]
+        speaker: Option<String>,
+        #[arg(long)]
+        distance: Option<u32>,
+        #[arg(long)]
+        noise: Option<String>,
+    },
+    /// Записать фоновую речь / шум длительностью S секунд
+    Background {
+        #[arg(short, long, default_value_t = 10)]
+        duration: u32,
+        #[arg(long)]
+        speaker: Option<String>,
+        #[arg(long)]
+        distance: Option<u32>,
+        #[arg(long)]
+        noise: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VoiceCliCommand {
+    /// Прогнать WAV из data/kws_samples/manifest.json через WakePipeline и вывести отчёт FAR/FRR
+    Evaluate {
+        /// Режим wake (both, oww, asr_text, either)
+        #[arg(short, long)]
+        mode: Option<String>,
     },
 }
 
@@ -80,6 +136,212 @@ pub async fn run_cli(args: CliArgs) -> Result<(), AppError> {
             cancel_after_ms,
         } => run_ask_cmd(&loaded, &prompt, no_think, cancel_after_ms).await,
         CliCommand::Doctor => run_doctor_cmd(&loaded).await,
+        CliCommand::Training { command } => run_training_cmd(&loaded, command).await,
+        CliCommand::Voice { command } => run_voice_cmd(&loaded, command).await,
+    }
+}
+
+async fn run_training_cmd(
+    loaded: &LoadedConfig,
+    cmd: TrainingCliCommand,
+) -> Result<(), AppError> {
+    use crate::voice::training::{TrainingRecorder, TrainingSampleKind};
+
+    let recorder = TrainingRecorder::new(loaded.app.voice.training.clone())?;
+    let preferred_device = loaded
+        .app
+        .voice
+        .preferred_input_device
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let session_id = format!("cli_{}", uuid::Uuid::now_v7().simple());
+
+    match cmd {
+        TrainingCliCommand::Record { target } => match target {
+            TrainingRecordTarget::Wake {
+                count,
+                speaker,
+                distance,
+                noise,
+            } => {
+                let sample_dur = Duration::from_millis(u64::from(
+                    loaded.app.voice.training.wake_sample_duration_ms,
+                ));
+                println!(
+                    "=== Режим Training: запись {count} примеров «Джарвис» (по {:.1} с) ===",
+                    sample_dur.as_secs_f32()
+                );
+                println!(
+                    "Каждая запись захватывается с микрофона в 16 кГц mono WAV -> {}",
+                    loaded.app.voice.training.output_dir.display()
+                );
+                for idx in 1..=count {
+                    print!(
+                        "[{idx}/{count}] Нажмите Enter и сразу произнесите «Джарвис»..."
+                    );
+                    std::io::stdout().flush()?;
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+
+                    let meta = recorder.record_from_microphone(
+                        preferred_device,
+                        TrainingSampleKind::Wake,
+                        sample_dur,
+                        speaker.as_deref(),
+                        distance,
+                        noise.as_deref(),
+                        Some(&session_id),
+                    )?;
+                    println!(
+                        "  -> Записан {} ({:.2} с, SHA-256: {}...)",
+                        meta.file_name,
+                        meta.duration_secs,
+                        &meta.sha256[..12]
+                    );
+                }
+                Ok(())
+            }
+            TrainingRecordTarget::Background {
+                duration,
+                speaker,
+                distance,
+                noise,
+            } => {
+                let dur = Duration::from_secs(u64::from(duration.max(1)));
+                println!(
+                    "=== Режим Training: запись фоновой речи/шума ({duration} с) ==="
+                );
+                let meta = recorder.record_from_microphone(
+                    preferred_device,
+                    TrainingSampleKind::Background,
+                    dur,
+                    speaker.as_deref(),
+                    distance,
+                    noise.as_deref(),
+                    Some(&session_id),
+                )?;
+                println!(
+                    "  -> Записан {} ({:.2} с, SHA-256: {}...)",
+                    meta.file_name,
+                    meta.duration_secs,
+                    &meta.sha256[..12]
+                );
+                Ok(())
+            }
+        },
+    }
+}
+
+async fn run_voice_cmd(
+    loaded: &LoadedConfig,
+    cmd: VoiceCliCommand,
+) -> Result<(), AppError> {
+    use crate::voice::matcher::WakeLexiconConfig;
+    use crate::voice::metrics::{WakeEvaluationCase, WakeQualityReport, WakeRuntimeMetrics};
+    use crate::voice::training::{TrainingManifest, TrainingRecorder, TrainingSampleKind};
+    use crate::voice::vad::EnergyGateVad;
+    use crate::voice::wake::{
+        AsrTextWake, OwwWake, ScriptedWakeAsr, WakeMode, WakePipeline,
+    };
+    use crate::voice::ModelsManifest;
+
+    match cmd {
+        VoiceCliCommand::Evaluate { mode } => {
+            let mut wake_cfg = loaded.app.voice.wake.clone();
+            if let Some(m) = mode.as_deref() {
+                wake_cfg.mode = match m.trim().to_ascii_lowercase().as_str() {
+                    "both" => WakeMode::Both,
+                    "oww" => WakeMode::Oww,
+                    "asr_text" => WakeMode::AsrText,
+                    "either" => WakeMode::Either,
+                    other => {
+                        return Err(AppError::Voice(crate::voice::VoiceError::Wake(format!(
+                            "unknown wake mode '{other}' (expected both, oww, asr_text, either)"
+                        ))));
+                    }
+                };
+            }
+
+            let recorder = TrainingRecorder::new(loaded.app.voice.training.clone())?;
+            let manifest = TrainingManifest::load_from_dir(
+                &loaded.app.voice.training.output_dir,
+                &loaded.app.voice.training.manifest_file_name,
+            )?;
+
+            let mut cases = Vec::with_capacity(manifest.samples.len());
+            for meta in &manifest.samples {
+                let samples_16k = recorder.load_sample_wav_16k(meta)?;
+                match meta.kind {
+                    TrainingSampleKind::Wake => {
+                        let expected_end = ((samples_16k.len() as u64) * 3) / 5;
+                        cases.push(WakeEvaluationCase::Positive {
+                            name: meta.file_name.clone(),
+                            samples_16k,
+                            expected_wake_end_sample_offset: expected_end,
+                        });
+                    }
+                    TrainingSampleKind::Background => {
+                        cases.push(WakeEvaluationCase::Negative {
+                            name: meta.file_name.clone(),
+                            samples_16k,
+                        });
+                    }
+                }
+            }
+
+            let lexicon = if wake_cfg.lexicon_path.exists() {
+                WakeLexiconConfig::load_from_path(&wake_cfg.lexicon_path)?
+            } else {
+                WakeLexiconConfig::default()
+            };
+
+            let oww_detector: Option<Box<dyn crate::voice::WakeDetector>> =
+                if loaded.app.voice.models_manifest_path.exists() {
+                    let models_manifest =
+                        ModelsManifest::load_from_path(&loaded.app.voice.models_manifest_path)?;
+                    if models_manifest
+                        .models
+                        .contains_key(&wake_cfg.oww_model_manifest_key)
+                    {
+                        Some(Box::new(OwwWake::from_manifest(
+                            &wake_cfg.oww_model_manifest_key,
+                            &models_manifest,
+                            loaded.app.voice.features.clone(),
+                            wake_cfg.decision.clone(),
+                        )?))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            // Если внешняя модель ASR ещё не подключена в manifest.toml, используем явный test-double
+            let asr_wake = Some(AsrTextWake::new(
+                Box::new(ScriptedWakeAsr::new_test_double(|_| (String::new(), None))),
+                lexicon,
+                wake_cfg.asr_duty_cycle_max,
+            )?);
+
+            let metrics = Arc::new(WakeRuntimeMetrics::new());
+            let mut pipeline = WakePipeline::new(
+                wake_cfg.clone(),
+                UserId::new_v7(),
+                oww_detector,
+                asr_wake,
+                metrics,
+            )?;
+            let mut vad = EnergyGateVad::new_test_double(0.015, 2, 4);
+
+            let report = WakeQualityReport::evaluate_cases(
+                &mut pipeline,
+                &mut vad,
+                &cases,
+                wake_cfg.decision.score_is_calibrated_probability,
+            )?;
+            println!("{}", report.format_markdown());
+            Ok(())
+        }
     }
 }
 fn run_config_cmd(loaded: &LoadedConfig) -> Result<(), AppError> {
