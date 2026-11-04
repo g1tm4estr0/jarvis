@@ -185,9 +185,11 @@ impl SkillExecutor {
         let args_hash = sha256_hex(canonical_args.as_bytes());
         let targets_summary = format_targets_summary(&desc, &resolved_targets);
 
+        let conditional_requires_approval = skill.requires_approval_for_call(&validated_args);
         let decision = self.evaluate_all_capabilities(
             identity,
             &desc,
+            conditional_requires_approval,
             &targets_summary,
             &canonical_args,
             &args_hash,
@@ -774,6 +776,7 @@ impl SkillExecutor {
         &self,
         identity: &IdentityContext,
         desc: &SkillDescriptor,
+        conditional_requires_approval: bool,
         targets_summary: &str,
         canonical_args: &str,
         args_hash: &str,
@@ -786,9 +789,10 @@ impl SkillExecutor {
         let mut required_approval: Option<ApprovalRequired> = None;
 
         for cap in caps {
-            let d = self.policy.evaluate(
+            let d = self.policy.evaluate_with_sensitivity(
                 identity,
                 cap,
+                conditional_requires_approval,
                 targets_summary,
                 canonical_args,
                 &desc.description,
@@ -808,7 +812,15 @@ impl SkillExecutor {
             return PolicyDecision::ApprovalRequired(req);
         }
 
-        if !matches!(desc.approval_requirement, ApprovalRequirement::Never) || !desc.read_only {
+        let descriptor_demands_approval = match desc.approval_requirement {
+            ApprovalRequirement::Never => !desc.read_only,
+            ApprovalRequirement::ConditionalPolicy => {
+                !desc.read_only || conditional_requires_approval
+            }
+            ApprovalRequirement::AlwaysHighImpact => true,
+        };
+
+        if descriptor_demands_approval {
             if !identity.trust_source.is_trusted_principal() {
                 return PolicyDecision::Denied(Denied {
                     capability: desc.required_capability,

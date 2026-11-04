@@ -14,7 +14,7 @@ use crate::core::request::{CancelTarget, Priority, RequestId, UserId};
 use crate::error::{CoreError, LlmError};
 use crate::llm::client::LlamaHttpClient;
 use crate::llm::protocol::{LlmEvent, LlmRequest};
-use crate::llm::LlmBackend;
+pub use crate::llm::LlmBackend;
 use crate::telemetry::metrics::{CallMetricsCollector, LlmCallMetrics};
 use crate::telemetry::trace::{log_call_metrics, CancelPhase, CancelTracker};
 

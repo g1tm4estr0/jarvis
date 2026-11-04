@@ -183,8 +183,10 @@ impl Orchestrator {
     ) -> Result<String, CoreError> {
         // 1. Шаг подготовки (Preparing)
         ctx.check_deadline_and_cancel()?;
-        self.persist_state(ctx, RequestState::Preparing, None, None)
-            .await?;
+        if matches!(ctx.state, RequestState::Received | RequestState::Queued) {
+            self.persist_state(ctx, RequestState::Preparing, None, None)
+                .await?;
+        }
 
         let user_text = match &ctx.source {
             TextSource::DirectText { text } => text.clone(),
@@ -333,6 +335,14 @@ impl Orchestrator {
                         cumulative_tool_output_bytes,
                         total_output_limit,
                     );
+                    if !ctx.state.can_transition_to(RequestState::Verifying) {
+                        let _ = self
+                            .persist_state(ctx, RequestState::WaitingForLlm, None, None)
+                            .await;
+                        let _ = self
+                            .persist_state(ctx, RequestState::Generating, None, None)
+                            .await;
+                    }
                     self.persist_state(ctx, RequestState::Verifying, None, None)
                         .await?;
                     self.persist_state(ctx, RequestState::Responding, None, None)

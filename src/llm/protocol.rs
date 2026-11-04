@@ -5,6 +5,9 @@ use serde_json::Value;
 use uuid::Uuid;
 use crate::error::LlmError;
 
+pub use crate::llm::LlmEventStream as LlmStream;
+pub type FunctionCallPayload = AssembledToolCall;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageRole {

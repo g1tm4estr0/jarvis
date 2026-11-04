@@ -7,6 +7,7 @@ use crate::adapters::telegram::TelegramConfig;
 use crate::adapters::web_ui::WebUiConfig;
 use crate::error::ConfigError;
 use crate::jobs::types::JobsConfig;
+use crate::skills::workspace_types::WorkspaceSkillsConfig;
 use crate::web::types::WebConfig;
 use crate::voice::VoiceConfig;
 use crate::wiki::WikiConfig;
@@ -43,6 +44,8 @@ pub struct AppConfig {
     pub web_ui: WebUiConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub workspace: WorkspaceSkillsConfig,
     pub telemetry: TelemetryConfig,
     pub paths: PathsConfig,
 }
@@ -464,6 +467,12 @@ impl AppConfig {
                 field: "voice.*",
                 reason,
             })?;
+        self.workspace
+            .validate()
+            .map_err(|reason| ConfigError::Validation {
+                field: "workspace.*",
+                reason,
+            })?;
 
         if self.llm.connect_timeout_ms > self.llm.overall_timeout_ms {
             return Err(ConfigError::Contradiction(
@@ -599,6 +608,7 @@ mod tests {
             telegram: TelegramConfig::default(),
             web_ui: WebUiConfig::default(),
             voice: VoiceConfig::default(),
+            workspace: WorkspaceSkillsConfig::default(),
             telemetry: TelemetryConfig {
                 log_level: "info".to_string(),
                 log_dir: PathBuf::from("logs"),

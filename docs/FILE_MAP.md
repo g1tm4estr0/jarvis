@@ -489,6 +489,57 @@
 - `#[derive(Debug, Clone, PartialEq)] pub struct DoubleTalkCorpusCase`
 - `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct BargeInEvaluationReport` (`pub fn evaluate_corpus(evaluated_mode: DuplexMode, max_far_per_hour: f64, cases: &[DoubleTalkCorpusCase]) -> Self`, `pub fn format_markdown(&self) -> String`)
 
+## src/skills/workspace_types.rs — типы конфигурации, двухфазных патчей, карантина и песочницы Этапа 11 (ADR-0005), статус: done
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)] pub enum FileCapabilityKind { Read, List, Create, Modify, Delete, Execute }` (`pub fn to_security_capability(self) -> Capability`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] #[serde(deny_unknown_fields)] pub struct AllowedRootSpec { pub root_id: String, pub path: PathBuf, pub allowed_ops: BTreeSet<FileCapabilityKind>, pub sensitive_read: bool, pub max_file_bytes: usize }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)] pub enum BackupPolicy { RequiredBeforeModify, SkipBackupLowValueTemp }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] #[serde(deny_unknown_fields)] pub struct QuarantinePolicyConfig { pub quarantine_dir: PathBuf, pub retention_days: u32, pub allow_permanent_purge_after_retention: bool }`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum FileContentKind { Utf8Text, EmptyNewFile, BinaryRejected }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SingleFilePatchProposal`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct MultiFilePatchProposal`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct QuarantineEntryManifest`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub enum SymbolBackendKind { LexicalRustAndCommonParser, Unavailable }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] #[serde(deny_unknown_fields)] pub struct TestProfileSpec`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)] pub enum SandboxExecutionMode { StrictWindowsJobAndRestrictedToken, ResourceBoundedUnsandboxedWithExplicitOwnerGrant, Disabled }`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] #[serde(deny_unknown_fields)] pub struct SandboxLimitsConfig`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct WorkspaceSkillsConfig` (`pub fn validate(&self) -> Result<(), String>`)
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)] pub struct SandboxExecutionReport`
+- `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)] pub enum WorkspaceSkillError`
+- `pub trait ProcessSandboxRunner: Send + Sync { fn execute_profile<'a>(...) -> Pin<Box<dyn Future<Output = Result<SandboxExecutionReport, WorkspaceSkillError>> + Send + 'a>>; }`
+
+## src/skills/path_guard.rs — реестр разрешённых корней, handle-relative доступ на `cap-std`, проверка `FILE_ATTRIBUTE_REPARSE_POINT` и `GetFileInformationByHandle` против TOCTOU (п. 1–2 `11.md`), статус: done
+- `pub const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;`
+- `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub struct FileHandleIdentity { pub volume_serial: u64, pub file_index: u128, pub size_bytes: u64, pub is_reparse_point: bool }`
+- `pub struct VerifiedWorkspacePath`
+- `#[derive(Debug, Clone)] pub struct WorkspacePathGuard` (`pub fn new(roots: Vec<AllowedRootSpec>) -> Result<Self, WorkspaceSkillError>`, `pub fn get_root(&self, root_id: &str) -> Result<&AllowedRootSpec, WorkspaceSkillError>`, `pub fn roots(&self) -> &BTreeMap<String, AllowedRootSpec>`, `pub fn resolve_file_in_root(...) -> Result<VerifiedWorkspacePath, WorkspaceSkillError>`, `pub fn resolve_directory_in_root(...) -> Result<(AllowedRootSpec, PathBuf, PathBuf, Dir), WorkspaceSkillError>`)
+- `pub fn read_verified_utf8_file(verified: &VerifiedWorkspacePath) -> Result<(String, String, FileHandleIdentity), WorkspaceSkillError>`
+- `pub fn sha256_bytes_hex(bytes: &[u8]) -> String`
+- `pub fn is_std_metadata_reparse_or_symlink(meta: &fs::Metadata) -> bool`
+- `pub fn is_cap_metadata_reparse_or_symlink(meta: &CapMetadata) -> bool`
+- `pub fn inspect_open_file_identity(file: &CapFile, display_path: &str) -> Result<FileHandleIdentity, WorkspaceSkillError>`
+
+## src/skills/file_ops.rs — двухфазные патчи (`similar`), бэкапы, откат многофайловых изменений, карантин удаления и навыки `fs.read`, `fs.list`, `fs.apply_patch`, `fs.delete` (п. 3 `11.md`), статус: done
+- `pub const EMPTY_NEW_FILE_BASE_HASH: &str = "new_file_absent";`
+- `pub fn compute_unified_diff(display_path: &str, base_content: &str, proposed_content: &str) -> (String, String)`
+- `pub fn prepare_single_file_patch(...) -> Result<SingleFilePatchProposal, WorkspaceSkillError>`
+- `pub fn prepare_multi_file_patch(...) -> Result<MultiFilePatchProposal, WorkspaceSkillError>`
+- `pub fn apply_single_file_patch(...) -> Result<Option<PathBuf>, WorkspaceSkillError>`
+- `pub fn apply_multi_file_patch(...) -> Result<Vec<String>, WorkspaceSkillError>`
+- `pub fn quarantine_delete_file(...) -> Result<QuarantineEntryManifest, WorkspaceSkillError>`
+- `pub struct FsReadSkill`, `pub struct FsListSkill`, `pub struct FsApplyPatchSkill`, `pub struct FsDeleteSkill`
+
+## src/skills/sandbox.rs — исполнение тест-профилей в Windows Job Object, очистка секретов из окружения и ограничение `stdout`/`stderr` (п. 5 `11.md`), статус: done
+- `pub fn is_forbidden_secret_or_home_env_key(key: &str) -> bool`
+- `pub fn validate_test_filter_arg(raw_filter: &str) -> Result<String, WorkspaceSkillError>`
+- `pub fn build_sanitized_environment(profile: &TestProfileSpec, isolated_run_dir: &Path) -> BTreeMap<String, String>`
+- `pub struct WindowsJobObjectGuard` (cfg `windows`: `create_and_configure`, `assign_process_raw_handle`, `terminate_all`)
+- `#[derive(Debug, Clone)] pub struct WindowsJobSandboxRunner` (`pub fn new(strict_os_filesystem_network_jail_verified: bool) -> Self`)
+- `pub struct ScriptedSandboxRunner` (`pub fn new_test_double<F>(handler: F) -> Self`)
+
+## src/skills/coding.rs — навыки разработки кода `code.tree`, `code.read_range`, `code.search`, `code.symbols`, `code.patch_propose`, `code.patch_apply`, `code.run_test_profile` (п. 4 `11.md`), статус: done
+- `pub struct CodeTreeSkill`, `pub struct CodeReadRangeSkill`, `pub struct CodeSearchSkill`, `pub struct CodeSymbolsSkill`, `pub struct CodePatchProposeSkill`, `pub struct CodePatchApplySkill`, `pub struct CodeRunTestProfileSkill`
+- `pub fn register_stage11_workspace_skills(catalog: &SkillCatalog, config: &WorkspaceSkillsConfig, sandbox_runner: Arc<dyn ProcessSandboxRunner>) -> Result<Arc<WorkspacePathGuard>, SkillError>`
+
 ## Тесты, инструменты и бенчмарки
 - `tools/kws/pipeline.py`, `tools/kws/README.md` — офлайн-конвейер подготовки данных, сплитов, negative mining, сверки препроцессинга и экспорта ONNX (п. 5 `7.md`), статус: done.
 - `tests/stage7a_audio_pipeline_and_vad_tests.rs`, `tests/stage7b_wake_pipeline_training_and_metrics_tests.rs` и все тесты этапов 0..6.5B — done.

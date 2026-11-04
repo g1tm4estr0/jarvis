@@ -1,7 +1,7 @@
 <!-- docs/IMPLEMENTATION_STATUS.md -->
 # Статус реализации Jarvis (IMPLEMENTATION_STATUS)
 
-Обновлено: Этап 9 (`done-9`).
+Обновлено: Этап 11 (`done-11`).
 
 ## Готовность этапов (порядок §11 Ядра)
 
@@ -25,4 +25,5 @@
 | **8** | `done` | Раздельные контракты `StreamingRecognizer` и `OfflineRecognizer` (`src/voice/stt.rs`), кандидаты `ToneStreamingRecognizer` (8 кГц CTC + `StatefulResampler16kTo8k` с антиалиасинговой фильтрацией и `flush`/`reset`) и `GigaAmOfflineRecognizer` (16 кГц) со статусом `Disabled` при отсутствии весов, `VoiceTranscriptNormalizer` (`src/voice/normalizer.rs`), подменяемый `AudioInputSource` (`src/voice/audio_io.rs`), автомат `VoiceSessionPipeline` (`src/voice/pipeline.rs`, внутренние `Endpointing`/`Submitted`/`ReadyForNextWake` без утечки в `UiEvent`, гейтинг `PartialTranscript` и `SpeculativeContextTracker`), CLI `jarvis voice replay <файл.wav>` и тесты `stage8_stt_pipeline_and_replay_tests`. |
 | **9** | `done` | Входной контракт `ResponseSegment` после gate (`src/voice/playback.rs`), потоковый `StatefulSentenceSplitter` и нормализатор `TtsTextNormalizer` + `config/phonetics_ru.toml` с защитой от произнесения «Джарвис» (`src/voice/tts_normalizer.rs`), дисковый кэш `TtsAudioCache` с метаданными формата (`src/voice/tts_cache.rs`), трейт `TtsEngine` и `PiperEngine` с правилом оценки кандидатов по RAM ≤ 600 МБ (`src/voice/tts.rs`), мгновенная отмена по `GenerationId`, reference-сигнал для AEC, CLI `jarvis voice speak` и тесты `stage9_tts_normalizer_playback_and_cancel_tests`. |
 | **10** | `done` | 4 режима `DuplexMode` (по умолчанию `SpeakersHalfDuplexWake`), единый stop через `CoreHandle::cancel(CancelTarget::CurrentInteractive)` (голос, UI, Telegram `/stop`, CLI), `EchoReferenceTimeline` (delay, drift, discontinuity), `EchoCanceller` (`NlmsEchoCanceller` с double-talk freeze, `WindowsVoiceDspProbeBackend`), wake/free barge-in с сохранением `pre_roll`, автоматический fallback при высоком FAR и тесты `stage10_aec_duplex_barge_in_and_stop_tests`. |
-| **11..12B** | `planned` | Файловые/системные навыки (11), релизная стабилизация (12A, 12B). |
+| **11** | `done` | Раздельные файловые/кодовые права (`FsRead`, `FsList`, `FsCreate`, `FsModify`, `FsDelete`, `CodeExecute`), защита путей Windows NTFS (`cap-std`, `dunce`, `FILE_ATTRIBUTE_REPARSE_POINT`, `GetFileInformationByHandle`), двухфазный патч (`base_sha256` + `diff_sha256` на `similar`) с бэкапом и откатом, карантин удаления, навыки кодирования (`code.tree` на `ignore`, `code.read_range`, `code.search`, `code.symbols`, `code.patch_propose`, `code.patch_apply`, `code.run_test_profile`), песочница Windows Job Object (`ADR-0005`), требования внешних сообщений v2 (`ADR-0006`) и тесты `stage11_fs_coding_sandbox_and_approvals_tests`. |
+| **12A..12B** | `planned` | Релизная стабилизация, сквозные и нагрузочные испытания, проверка бюджетов RAM/VRAM/CPU (12A, 12B). |

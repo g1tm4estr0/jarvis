@@ -7,6 +7,10 @@ pub mod protocol;
 pub mod scheduler;
 pub mod token_budget;
 
+pub mod permit {
+    pub use crate::llm::scheduler::LlmPermitGate;
+}
+
 use std::pin::Pin;
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
