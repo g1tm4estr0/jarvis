@@ -1469,6 +1469,50 @@ impl Skill for TelegramNotifyOwnerPlaceholderSkill {
         }])
     }
 
+    fn build_approval_preview(
+        &self,
+        validated_args: &Value,
+        _resolved_targets: &[ResolvedTarget],
+    ) -> crate::security::approvals::ApprovalPreview {
+        let msg = validated_args
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let urgency = validated_args
+            .get("urgency")
+            .and_then(Value::as_str)
+            .unwrap_or("info");
+        crate::security::approvals::ApprovalPreview {
+            recipient: Some("owner_primary".to_string()),
+            target_path: None,
+            diff_preview: Some(msg.to_string()),
+            scheduled_time: None,
+            timezone: None,
+            effect_summary: format!("Telegram notify_owner (urgency={urgency}): {msg}"),
+        }
+    }
+
+    fn content_attachment_hashes(
+        &self,
+        validated_args: &Value,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        if let Some(msg) = validated_args.get("message").and_then(Value::as_str) {
+            map.insert(
+                "message".to_string(),
+                crate::security::approvals::sha256_hex(msg.trim().as_bytes()),
+            );
+        }
+        if let Some(urg) = validated_args.get("urgency").and_then(Value::as_str) {
+            map.insert(
+                "urgency".to_string(),
+                crate::security::approvals::sha256_hex(urg.trim().as_bytes()),
+            );
+        }
+        map
+    }
+
     fn execute<'a>(
         &'a self,
         validated_args: Value,
@@ -1480,28 +1524,71 @@ impl Skill for TelegramNotifyOwnerPlaceholderSkill {
             };
             let parsed: TelegramNotifyOwnerArgs = serde_json::from_value(validated_args)
                 .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
-            let sent = dispatcher
+            match dispatcher
                 .send_proactive_owner_message(parsed.message.trim())
                 .await
-                .map_err(|e| CoreError::ResourceRejected(format!("telegram.notify_owner failed: {e}")))?;
-            let msg_ref = format!("tg:{}:{}", sent.chat_id, sent.message_id);
-            let res_dto = TelegramNotifyOwnerResult {
-                delivered: true,
-                message_id: Some(msg_ref.clone()),
-            };
-            let structured = serde_json::to_value(&res_dto)
-                .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
-            Ok(SkillExecutionOutput {
-                content: serde_json::to_string(&structured).unwrap_or_default(),
-                contains_external_claims: false,
-                structured_output: Some(structured),
-                outcome: OperationOutcome::Succeeded,
-                provider_reference: Some(msg_ref),
-                observed_effect: ObservedEffect::ReadItems { count: 1 },
-                safe_summary: "telegram.notify_owner: сообщение доставлено владельцу".to_string(),
-                retryability: Retryability::NonRetryable,
-                evidence: Vec::new(),
-            })
+            {
+                Ok(sent) => {
+                    let msg_ref = format!("tg:{}:{}", sent.chat_id, sent.message_id);
+                    let res_dto = TelegramNotifyOwnerResult {
+                        delivered: true,
+                        message_id: Some(msg_ref.clone()),
+                    };
+                    let structured = serde_json::to_value(&res_dto)
+                        .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+                    Ok(SkillExecutionOutput {
+                        content: serde_json::to_string(&structured).unwrap_or_default(),
+                        contains_external_claims: false,
+                        structured_output: Some(structured),
+                        outcome: OperationOutcome::Succeeded,
+                        provider_reference: Some(msg_ref.clone()),
+                        observed_effect: ObservedEffect::ExternalAction {
+                            summary: format!("Доставлено владельцу в Telegram ({msg_ref})"),
+                        },
+                        safe_summary: "telegram.notify_owner: сообщение доставлено владельцу"
+                            .to_string(),
+                        retryability: Retryability::NonRetryable,
+                        evidence: Vec::new(),
+                    })
+                }
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let lower = err_text.to_ascii_lowercase();
+                    // П. 6 `11.md` (N3, N11): если произошёл таймаут или обрыв после возможного принятия сервером —
+                    // сохраняем UnknownOutcome и запрещаем blind retry без сверки.
+                    if lower.contains("timeout")
+                        || lower.contains("timed out")
+                        || lower.contains("unknown_outcome")
+                    {
+                        let res_dto = TelegramNotifyOwnerResult {
+                            delivered: false,
+                            message_id: None,
+                        };
+                        let structured = serde_json::to_value(&res_dto)
+                            .map_err(|e| CoreError::ResourceRejected(e.to_string()))?;
+                        return Ok(SkillExecutionOutput {
+                            content: serde_json::to_string(&structured).unwrap_or_default(),
+                            contains_external_claims: false,
+                            structured_output: Some(structured),
+                            outcome: OperationOutcome::UnknownOutcome,
+                            provider_reference: None,
+                            observed_effect: ObservedEffect::ExternalAction {
+                                summary: format!(
+                                    "Исход отправки в Telegram неопределён (таймаут после отправки): {err_text}; требуется сверка перед повтором"
+                                ),
+                            },
+                            safe_summary: format!(
+                                "telegram.notify_owner: UnknownOutcome ({err_text}) — blind retry запрещён"
+                            ),
+                            retryability: Retryability::UnsafeUnknownOutcome,
+                            evidence: Vec::new(),
+                        });
+                    }
+                    Err(CoreError::ResourceRejected(format!(
+                        "telegram.notify_owner failed: {err_text}"
+                    )))
+                }
+            }
         })
     }
 }

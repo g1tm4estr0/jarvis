@@ -613,6 +613,16 @@ pub trait Skill: Send + Sync {
         self.descriptor().read_only
     }
 
+    /// Для навыков с `ApprovalRequirement::ConditionalPolicy` (например, чтение из корня с `sensitive_read = true`):
+    /// определяет по проверенным аргументам, требуется ли подтверждение владельца для данного вызова (п. 1 `11.md`).
+    fn requires_approval_for_call(&self, _validated_args: &Value) -> bool {
+        match self.descriptor().approval_requirement {
+            ApprovalRequirement::Never => false,
+            ApprovalRequirement::ConditionalPolicy => !self.descriptor().read_only,
+            ApprovalRequirement::AlwaysHighImpact => true,
+        }
+    }
+
     fn execute<'a>(
         &'a self,
         validated_args: Value,

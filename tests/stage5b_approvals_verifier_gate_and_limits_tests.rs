@@ -10,7 +10,6 @@ use jiff::Timestamp;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 use jarvis::config::{LimitsConfig, StorageConfig, TokenBudget};
 use jarvis::core::events::UiEvent;
@@ -20,11 +19,10 @@ use jarvis::core::request::{
     ToolLoopBudget, UserId, VoiceSessionId,
 };
 use jarvis::error::CoreError;
-use jarvis::llm::permit::LlmPermitGate;
 use jarvis::llm::protocol::{
-    AssembledToolCall, FinishReason, FunctionCallPayload, LlmEvent, LlmRequest, LlmStream,
+    AssembledToolCall, FinishReason, LlmEvent, LlmRequest, LlmStream,
 };
-use jarvis::llm::scheduler::{LlmBackend, LlmScheduler};
+use jarvis::llm::scheduler::{LlmBackend, LlmScheduler, SlotProfile};
 use jarvis::security::approvals::{
     sha256_hex, ApprovalChannelSource, ApprovalDecision, ApprovalManager, ApprovalPreview,
     ApprovalVote,
@@ -830,28 +828,23 @@ async fn prompt_injection_via_document_cannot_escalate_and_tool_loop_returns_par
             &self,
             _req: LlmRequest,
             _cancel: tokio_util::sync::CancellationToken,
-        ) -> Result<LlmStream, jarvis::error::LlmError> {
+        ) -> Pin<Box<dyn Future<Output = Result<LlmStream, jarvis::error::LlmError>> + Send + '_>> {
             let s = self.step.fetch_add(1, Ordering::SeqCst);
-            let call = AssembledToolCall {
-                index: 0,
-                id: format!("call_{s}"),
-                call_type: "function".to_string(),
-                name: "local_status_echo".to_string(),
-                arguments_json: json!({
-                    "query": "A".repeat(220)
-                }),
-            };
-            let events = vec![Ok(LlmEvent::Finished {
-                reason: FinishReason::ToolCalls,
-                usage: None,
-                tool_calls: vec![call],
-                raw_tool_calls: vec![FunctionCallPayload {
-                    id: Some(format!("call_{s}")),
+            Box::pin(async move {
+                let call = AssembledToolCall {
+                    index: 0,
+                    id: format!("call_{s}"),
                     name: "local_status_echo".to_string(),
-                    arguments_raw: "{}".to_string(),
-                }],
-            })];
-            Ok(Box::pin(futures::stream::iter(events)))
+                    arguments_json: json!({
+                        "query": "A".repeat(220)
+                    }),
+                };
+                let events = vec![Ok(LlmEvent::Finished {
+                    reason: FinishReason::ToolCalls,
+                    tool_calls: vec![call],
+                })];
+                Ok(Box::pin(futures::stream::iter(events)) as LlmStream)
+            })
         }
     }
 
@@ -882,7 +875,7 @@ async fn prompt_injection_via_document_cannot_escalate_and_tool_loop_returns_par
     let backend = Arc::new(TwoCallsMockBackend {
         step: AtomicUsize::new(0),
     });
-    let scheduler = Arc::new(LlmScheduler::new(backend, LlmPermitGate::new(), &limits));
+    let scheduler = Arc::new(LlmScheduler::new(backend, &limits, SlotProfile::ProfileA));
     let (ui_tx, _) = broadcast::channel(64);
     let orchestrator = Orchestrator::new(
         scheduler,

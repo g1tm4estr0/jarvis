@@ -1,6 +1,6 @@
 # Cargo.toml
 [workspace]
-members = [".","overlay/src-tauri"]
+members = [".", "overlay/src-tauri"]
 exclude = ["tools/dep_probe", "overlay/src-tauri"]
 resolver = "2"
 
@@ -9,7 +9,7 @@ name = "jarvis"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Local Russian voice and text assistant (Stage 7A)"
+description = "Local Russian voice and text assistant (Stage 11)"
 publish = false
 
 [features]
@@ -25,11 +25,14 @@ tts-sidecar = []
 anyhow = "1.0.95"
 axum = { version = "0.7.9", features = ["ws"] }
 bytes = "1.9.0"
+cap-std = "3.4.1"
 clap = { version = "4.5.27", features = ["derive", "env"] }
 cpal = "0.15.3"
+dunce = "1.0.5"
 futures = "0.3.31"
 hickory-resolver = "0.24.2"
 hound = "3.5.1"
+ignore = "0.4.23"
 ipnet = "2.11.0"
 jiff = { version = "0.2.1", features = ["serde"] }
 jsonschema = { version = "0.26.2", default-features = false }
@@ -63,6 +66,15 @@ tract-onnx = { version = "0.23.9", optional = true }
 unicode-normalization = "0.1.24"
 url = "2.5.8"
 uuid = { version = "1.12.1", features = ["v7", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 criterion = "0.5.1"

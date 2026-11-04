@@ -264,7 +264,6 @@ fn both_mode_confirms_oww_with_asr_and_automatically_captures_query_audio() {
     cfg.decision.consecutive_detections = 1;
 
     let feat_cfg = FeatureConfigV1::default();
-    // OwwWake срабатывает, когда амплитуда сигнала создаёт высокие лог-мел признаки
     // OwwWake срабатывает, когда пиковый лог-мел бин превышает порог активного тона
     let oww = OwwWake::new_with_scorer(feat_cfg, cfg.decision.clone(), |feats| {
         let max_v = feats.iter().copied().fold(f32::NEG_INFINITY, f32::max);
